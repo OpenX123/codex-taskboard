@@ -1,11 +1,70 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { DEFAULT_LABEL_NAMES, JIRA_PROJECT_ID } from "../shared/domain.mjs";
 
 const DEFAULT_PROJECT_LABELS_JSON = JSON.stringify(DEFAULT_LABEL_NAMES);
+const BUSINESS_SCHEMA_VERSION = 2;
+
+function isExistingDatabase(filename) {
+  if (filename === ":memory:") return false;
+  try {
+    const stats = statSync(filename);
+    return stats.isFile() && stats.size > 0;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function assertIntegrity(database, label) {
+  const results = database.prepare("PRAGMA integrity_check").all();
+  if (
+    results.length !== 1
+    || String(results[0].integrity_check ?? "").toLowerCase() !== "ok"
+  ) {
+    const details = results.map((result) => result.integrity_check).filter(Boolean).join("; ");
+    throw new Error(`${label} failed PRAGMA integrity_check${details ? `: ${details}` : ""}`);
+  }
+}
+
+function createVerifiedMigrationBackup(database, filename, fromVersion) {
+  const resolvedFilename = path.resolve(filename);
+  const backupDirectory = `${resolvedFilename}.backups`;
+  let backupPath = null;
+  try {
+    mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") chmodSync(backupDirectory, 0o700);
+
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    backupPath = path.join(
+      backupDirectory,
+      `${path.basename(filename)}.pre-v${BUSINESS_SCHEMA_VERSION}.from-v${fromVersion}.${timestamp}.${randomUUID()}.sqlite`,
+    );
+
+    // VACUUM INTO is a transaction-consistent SQLite snapshot and includes committed WAL data.
+    // Unlike copying only the main file, it is safe while this connection is in WAL mode.
+    database.prepare("VACUUM INTO ?").run(backupPath);
+    if (process.platform !== "win32") chmodSync(backupPath, 0o600);
+
+    let backup;
+    try {
+      backup = new DatabaseSync(backupPath, { readOnly: true });
+      assertIntegrity(backup, `Migration backup '${backupPath}'`);
+    } finally {
+      backup?.close();
+    }
+  } catch (error) {
+    const location = backupPath ? ` at '${backupPath}'` : "";
+    throw new Error(
+      `Could not create and verify the required pre-migration backup${location}; the database was not migrated`,
+      { cause: error },
+    );
+  }
+  return backupPath;
+}
 
 export class ApiError extends Error {
   constructor(status, code, message, details) {
@@ -14,6 +73,16 @@ export class ApiError extends Error {
     this.status = status;
     this.code = code;
     this.details = details;
+  }
+}
+
+function assertTaskCompletionAuthorized(actor, targetStatus) {
+  if (actor?.type === "agent" && targetStatus === "done") {
+    throw new ApiError(
+      403,
+      "USER_ACCEPTANCE_REQUIRED",
+      "Only an explicit user acceptance can move a task to done",
+    );
   }
 }
 
@@ -323,6 +392,20 @@ function projectFromRow(row) {
   };
 }
 
+function logicalWorkspaceFromRow(row) {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    name: row.name,
+    kind: row.kind,
+    repoKey: row.repo_key,
+    branch: row.branch,
+    version: row.version,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function projectSummaryFromRow(row) {
   return {
     projectId: row.project_id,
@@ -395,13 +478,76 @@ function projectPrefix(projectId) {
   return (prefix || "TASK").slice(0, 12);
 }
 
+function stableLegacyId(prefix, ...parts) {
+  const hash = createHash("sha256")
+    .update(parts.map((part) => String(part)).join("\0"))
+    .digest("hex")
+    .slice(0, 32);
+  return `${prefix}-${hash}`;
+}
+
+function defaultLogicalWorkspaceId(projectId) {
+  return stableLegacyId("workspace-default", projectId);
+}
+
+function legacyTaskWorkspaceId(taskId, sourceId) {
+  return stableLegacyId("workspace-legacy", taskId, sourceId);
+}
+
+function absoluteLegacyPath(value) {
+  return typeof value === "string" && value.trim() !== "" && path.isAbsolute(value)
+    ? value
+    : null;
+}
+
 export class TaskboardDatabase {
   constructor(filename) {
+    const existingDatabase = isExistingDatabase(filename);
     mkdirSync(path.dirname(filename), { recursive: true });
-    this.database = new DatabaseSync(filename);
-    this.database.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-    this.#migrate();
-    this.interruptAbandonedAiChatRuns();
+    this.migrationBackupPath = null;
+    try {
+      this.database = new DatabaseSync(filename);
+      this.database.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+      const schemaVersion = Number(
+        this.database.prepare("PRAGMA user_version").get().user_version,
+      );
+      if (schemaVersion > BUSINESS_SCHEMA_VERSION) {
+        throw new Error(
+          `Database schema v${schemaVersion} is newer than supported v${BUSINESS_SCHEMA_VERSION}`,
+        );
+      }
+
+      if (!existingDatabase || schemaVersion < BUSINESS_SCHEMA_VERSION) {
+        if (existingDatabase) {
+          this.migrationBackupPath = createVerifiedMigrationBackup(
+            this.database,
+            filename,
+            schemaVersion,
+          );
+        }
+        try {
+          this.#migrate();
+          assertIntegrity(this.database, "Migrated taskboard database");
+          const foreignKeyViolation = this.database.prepare("PRAGMA foreign_key_check").get();
+          if (foreignKeyViolation) {
+            throw new Error(
+              `Migrated taskboard database has a foreign key violation in '${foreignKeyViolation.table}'`,
+            );
+          }
+          this.database.exec(`PRAGMA user_version = ${BUSINESS_SCHEMA_VERSION}`);
+        } catch (error) {
+          const recovery = this.migrationBackupPath
+            ? ` A verified pre-migration backup is preserved at '${this.migrationBackupPath}'.`
+            : "";
+          throw new Error(`Taskboard database migration failed.${recovery}`, { cause: error });
+        }
+      }
+      this.#ensureDefaultLogicalWorkspaces();
+      this.interruptAbandonedAiChatRuns();
+    } catch (error) {
+      this.database?.close();
+      throw error;
+    }
   }
 
   #migrate() {
@@ -518,6 +664,30 @@ export class TaskboardDatabase {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS logical_workspaces (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('folder', 'worktree')),
+        repo_key TEXT,
+        branch TEXT,
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS logical_workspaces_project_created
+        ON logical_workspaces(project_id, created_at, id);
+
+      CREATE TABLE IF NOT EXISTS idempotency_keys (
+        scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        request_fingerprint TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (scope, key)
+      );
+
       CREATE TABLE IF NOT EXISTS project_summaries (
         project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
         summary TEXT,
@@ -609,7 +779,6 @@ export class TaskboardDatabase {
         UPDATE tasks
         SET thread_id = COALESCE(thread_id, linked_thread_id)
       `);
-      this.database.exec("ALTER TABLE tasks DROP COLUMN linked_thread_id");
     }
     if (!taskColumns.some((column) => column.name === "git_branch")) {
       this.database.exec("ALTER TABLE tasks ADD COLUMN git_branch TEXT");
@@ -632,7 +801,6 @@ export class TaskboardDatabase {
     if (!taskColumns.some((column) => column.name === "recurrence_unit")) {
       this.database.exec("ALTER TABLE tasks ADD COLUMN recurrence_unit TEXT");
     }
-    this.#migrateTaskStatuses();
     const migratedTaskColumns = this.database.prepare("PRAGMA table_info(tasks)").all();
     if (!migratedTaskColumns.some((column) => column.name === "creator_type")) {
       this.database.exec("ALTER TABLE tasks ADD COLUMN creator_type TEXT NOT NULL DEFAULT 'user'");
@@ -665,12 +833,6 @@ export class TaskboardDatabase {
       this.database.exec("ALTER TABLE tasks ADD COLUMN external_url TEXT");
     }
     this.database.exec(`
-      DROP INDEX IF EXISTS tasks_external_source_id;
-      CREATE UNIQUE INDEX IF NOT EXISTS tasks_external_source_origin_id
-      ON tasks(external_source, external_origin, external_id)
-      WHERE external_source IS NOT NULL AND external_origin IS NOT NULL AND external_id IS NOT NULL
-    `);
-    this.database.exec(`
       UPDATE tasks
       SET creator_type = 'agent', creator_id = 'codex-agent', creator_name = 'Codex Agent'
       WHERE thread_id IS NOT NULL AND version = 1 AND creator_id = 'local-user'
@@ -695,6 +857,13 @@ export class TaskboardDatabase {
         throw error;
       }
     }
+    this.#migrateTaskStatuses();
+    this.database.exec(`
+      DROP INDEX IF EXISTS tasks_external_source_id;
+      CREATE UNIQUE INDEX IF NOT EXISTS tasks_external_source_origin_id
+      ON tasks(external_source, external_origin, external_id)
+      WHERE external_source IS NOT NULL AND external_origin IS NOT NULL AND external_id IS NOT NULL
+    `);
     if (!projectColumns.some((column) => column.name === "labels")) {
       this.database.exec("BEGIN IMMEDIATE");
       try {
@@ -805,7 +974,9 @@ export class TaskboardDatabase {
         ))
         WHERE thread_id IS NULL
       `);
-      this.database.exec("DROP TABLE task_threads");
+      // Keep the legacy aggregate table as a compatibility projection. The v2
+      // application never writes it, but retaining it avoids destroying data
+      // that may still be useful to an older binary or a manual recovery.
     }
 
     const attachmentColumns = this.database.prepare("PRAGMA table_info(attachments)").all();
@@ -822,9 +993,40 @@ export class TaskboardDatabase {
     `).run(timestamp, timestamp);
     this.database.prepare(`
       UPDATE projects
-      SET name = '全局', workspace_path = NULL, updated_at = ?
-      WHERE id = 'local' AND (name != '全局' OR workspace_path IS NOT NULL)
+      SET name = '全局', updated_at = ?
+      WHERE id = 'local' AND name != '全局'
     `).run(timestamp);
+  }
+
+  #insertDefaultLogicalWorkspace(project, timestamp = now()) {
+    const createdAt = project.created_at ?? timestamp;
+    const updatedAt = project.updated_at ?? createdAt;
+    this.database.prepare(`
+      INSERT INTO logical_workspaces (
+        id, project_id, name, kind, repo_key, branch, version, created_at, updated_at
+      ) VALUES (?, ?, ?, 'folder', NULL, NULL, 1, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `).run(
+      defaultLogicalWorkspaceId(project.id),
+      project.id,
+      `${project.name} · Default`,
+      createdAt,
+      updatedAt,
+    );
+  }
+
+  #ensureDefaultLogicalWorkspaces() {
+    const projects = this.database.prepare(`
+      SELECT id, name, created_at, updated_at FROM projects ORDER BY created_at, id
+    `).all();
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      for (const project of projects) this.#insertDefaultLogicalWorkspace(project);
+      this.database.exec("COMMIT");
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   close() {
@@ -843,9 +1045,38 @@ export class TaskboardDatabase {
       return;
     }
 
+    const taskColumns = this.database.prepare("PRAGMA table_info(tasks)").all();
+    const preserveLinkedThreadId = taskColumns.some((column) => (
+      column.name === "linked_thread_id"
+    ));
+    const linkedThreadDefinition = preserveLinkedThreadId ? "linked_thread_id TEXT," : "";
+    const linkedThreadInsertColumn = preserveLinkedThreadId ? "linked_thread_id," : "";
+    const linkedThreadSelectColumn = preserveLinkedThreadId ? "linked_thread_id," : "";
+
     this.database.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE");
     try {
       this.database.exec(`
+        CREATE TABLE IF NOT EXISTS tasks_legacy_pre_v2 AS
+        SELECT * FROM tasks;
+
+        CREATE TRIGGER IF NOT EXISTS tasks_legacy_pre_v2_read_only_insert
+        BEFORE INSERT ON tasks_legacy_pre_v2
+        BEGIN
+          SELECT RAISE(ABORT, 'tasks_legacy_pre_v2 is a read-only migration snapshot');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS tasks_legacy_pre_v2_read_only_update
+        BEFORE UPDATE ON tasks_legacy_pre_v2
+        BEGIN
+          SELECT RAISE(ABORT, 'tasks_legacy_pre_v2 is a read-only migration snapshot');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS tasks_legacy_pre_v2_read_only_delete
+        BEFORE DELETE ON tasks_legacy_pre_v2
+        BEGIN
+          SELECT RAISE(ABORT, 'tasks_legacy_pre_v2 is a read-only migration snapshot');
+        END;
+
         CREATE TABLE tasks_status_migration (
           id TEXT PRIMARY KEY,
           identifier TEXT NOT NULL UNIQUE,
@@ -859,10 +1090,20 @@ export class TaskboardDatabase {
           labels TEXT NOT NULL DEFAULT '[]',
           sort_order REAL NOT NULL,
           thread_id TEXT,
+          ${linkedThreadDefinition}
           thread_codex_project_id TEXT,
           thread_codex_project_kind TEXT,
           thread_codex_host_id TEXT,
           thread_workspace_path TEXT,
+          creator_type TEXT NOT NULL DEFAULT 'user',
+          creator_id TEXT NOT NULL DEFAULT 'local-user',
+          creator_name TEXT NOT NULL DEFAULT '本地用户',
+          creator_avatar_url TEXT,
+          assignee_type TEXT NOT NULL DEFAULT 'user' CHECK (assignee_type IN ('user', 'agent')),
+          assignee_id TEXT NOT NULL DEFAULT 'local-user',
+          assignee_name TEXT NOT NULL DEFAULT '本地用户',
+          assignee_avatar_url TEXT,
+          workflow_id TEXT,
           git_branch TEXT,
           worktree_path TEXT,
           worktree_branch TEXT,
@@ -870,6 +1111,11 @@ export class TaskboardDatabase {
           due_date TEXT,
           recurrence_interval INTEGER,
           recurrence_unit TEXT,
+          external_source TEXT,
+          external_origin TEXT,
+          external_id TEXT,
+          external_key TEXT,
+          external_url TEXT,
           archived_at TEXT,
           version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
           created_at TEXT NOT NULL,
@@ -878,16 +1124,24 @@ export class TaskboardDatabase {
 
         INSERT INTO tasks_status_migration (
           id, identifier, project_id, title, description, status, priority, labels,
-          sort_order, thread_id, thread_codex_project_id, thread_codex_project_kind,
-          thread_codex_host_id, thread_workspace_path, git_branch, worktree_path, worktree_branch,
+          sort_order, thread_id, ${linkedThreadInsertColumn} thread_codex_project_id, thread_codex_project_kind,
+          thread_codex_host_id, thread_workspace_path,
+          creator_type, creator_id, creator_name, creator_avatar_url,
+          assignee_type, assignee_id, assignee_name, assignee_avatar_url, workflow_id,
+          git_branch, worktree_path, worktree_branch,
           start_date, due_date, recurrence_interval, recurrence_unit,
+          external_source, external_origin, external_id, external_key, external_url,
           archived_at, version, created_at, updated_at
         )
         SELECT
           id, identifier, project_id, title, description, status, priority, labels,
-          sort_order, thread_id, thread_codex_project_id, thread_codex_project_kind,
-          thread_codex_host_id, thread_workspace_path, git_branch, worktree_path, worktree_branch,
+          sort_order, thread_id, ${linkedThreadSelectColumn} thread_codex_project_id, thread_codex_project_kind,
+          thread_codex_host_id, thread_workspace_path,
+          creator_type, creator_id, creator_name, creator_avatar_url,
+          assignee_type, assignee_id, assignee_name, assignee_avatar_url, workflow_id,
+          git_branch, worktree_path, worktree_branch,
           start_date, due_date, recurrence_interval, recurrence_unit,
+          external_source, external_origin, external_id, external_key, external_url,
           archived_at, version, created_at, updated_at
         FROM tasks;
 
@@ -935,6 +1189,7 @@ export class TaskboardDatabase {
 
   createProject(input) {
     const timestamp = now();
+    this.database.exec("BEGIN IMMEDIATE");
     try {
       this.database.prepare(`
         INSERT INTO projects (
@@ -943,12 +1198,20 @@ export class TaskboardDatabase {
       `).run(
         input.id,
         input.name,
-        input.workspacePath,
+        input.workspacePath ?? null,
         DEFAULT_PROJECT_LABELS_JSON,
         timestamp,
         timestamp,
       );
+      this.#insertDefaultLogicalWorkspace({
+        id: input.id,
+        name: input.name,
+        created_at: timestamp,
+        updated_at: timestamp,
+      });
+      this.database.exec("COMMIT");
     } catch (error) {
+      this.database.exec("ROLLBACK");
       if (String(error.message).includes("UNIQUE constraint failed")) {
         throw new ApiError(409, "PROJECT_EXISTS", `Project '${input.id}' already exists`);
       }
@@ -959,11 +1222,22 @@ export class TaskboardDatabase {
 
   ensureJiraProject(name) {
     const timestamp = now();
-    this.database.prepare(`
-      INSERT INTO projects (id, name, workspace_path, next_task_number, created_at, updated_at)
-      VALUES (?, ?, NULL, 1, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at
-    `).run(JIRA_PROJECT_ID, name, timestamp, timestamp);
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      this.database.prepare(`
+        INSERT INTO projects (id, name, workspace_path, next_task_number, created_at, updated_at)
+        VALUES (?, ?, NULL, 1, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at
+      `).run(JIRA_PROJECT_ID, name, timestamp, timestamp);
+      const project = this.database.prepare(`
+        SELECT id, name, created_at, updated_at FROM projects WHERE id = ?
+      `).get(JIRA_PROJECT_ID);
+      this.#insertDefaultLogicalWorkspace(project, timestamp);
+      this.database.exec("COMMIT");
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
     return this.database.prepare(`
       SELECT
         projects.id,
@@ -995,6 +1269,10 @@ export class TaskboardDatabase {
           labels = excluded.labels,
           updated_at = excluded.updated_at
       `).run(JIRA_PROJECT_ID, projectName, projectLabels, timestamp, timestamp);
+      const jiraProject = this.database.prepare(`
+        SELECT id, name, created_at, updated_at FROM projects WHERE id = ?
+      `).get(JIRA_PROJECT_ID);
+      this.#insertDefaultLogicalWorkspace(jiraProject, timestamp);
       const findExisting = this.database.prepare(`
         SELECT * FROM tasks
         WHERE external_source = 'jira' AND external_origin = ? AND external_id = ?
@@ -1211,6 +1489,298 @@ export class TaskboardDatabase {
         projects.updated_at
     `).get(id);
     return row ? projectFromRow(row) : null;
+  }
+
+  getIdempotency(scope, key) {
+    return this.database.prepare(`
+      SELECT request_fingerprint, resource_id
+      FROM idempotency_keys
+      WHERE scope = ? AND key = ?
+    `).get(scope, key) ?? null;
+  }
+
+  recordIdempotency(scope, key, requestFingerprint, resourceId) {
+    try {
+      this.database.prepare(`
+        INSERT INTO idempotency_keys (
+          scope, key, request_fingerprint, resource_id, created_at
+        ) VALUES (?, ?, ?, ?, ?)
+      `).run(scope, key, requestFingerprint, resourceId, now());
+    } catch (error) {
+      if (!String(error.message).includes("UNIQUE constraint failed")) throw error;
+      const existing = this.getIdempotency(scope, key);
+      if (existing?.request_fingerprint !== requestFingerprint) {
+        throw new ApiError(
+          409,
+          "IDEMPOTENCY_CONFLICT",
+          "Idempotency-Key was already used with a different request",
+        );
+      }
+    }
+  }
+
+  listLogicalWorkspaces(filters = {}) {
+    const where = [];
+    const values = [];
+    if (filters.projectId !== undefined) {
+      where.push("project_id = ?");
+      values.push(filters.projectId);
+    }
+    return this.database.prepare(`
+      SELECT * FROM logical_workspaces
+      ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+      ORDER BY project_id, created_at, id
+    `).all(...values).map(logicalWorkspaceFromRow);
+  }
+
+  getLogicalWorkspace(id) {
+    const row = this.database.prepare("SELECT * FROM logical_workspaces WHERE id = ?").get(id);
+    return row ? logicalWorkspaceFromRow(row) : null;
+  }
+
+  createLogicalWorkspace(input) {
+    if (!this.getProject(input.projectId)) {
+      throw new ApiError(404, "PROJECT_NOT_FOUND", `Project '${input.projectId}' does not exist`);
+    }
+    const id = input.id ?? randomUUID();
+    const timestamp = now();
+    try {
+      this.database.prepare(`
+        INSERT INTO logical_workspaces (
+          id, project_id, name, kind, repo_key, branch, version, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+      `).run(
+        id,
+        input.projectId,
+        input.name,
+        input.kind,
+        input.repoKey ?? null,
+        input.branch ?? null,
+        timestamp,
+        timestamp,
+      );
+    } catch (error) {
+      if (String(error.message).includes("UNIQUE constraint failed")) {
+        throw new ApiError(409, "WORKSPACE_EXISTS", `Workspace '${id}' already exists`);
+      }
+      throw error;
+    }
+    return this.getLogicalWorkspace(id);
+  }
+
+  prepareLegacyRuntimeMigration() {
+    const projects = this.database.prepare(`
+      SELECT id, name, workspace_path, created_at, updated_at
+      FROM projects
+      ORDER BY created_at, id
+    `).all();
+    const tasks = this.database.prepare(`
+      SELECT
+        id, identifier, project_id, thread_id, thread_workspace_path,
+        worktree_path, worktree_branch, created_at, updated_at
+      FROM tasks
+      ORDER BY created_at, id
+    `).all();
+    const comments = this.database.prepare(`
+      SELECT id, task_id, thread_id, thread_workspace_path, created_at, updated_at
+      FROM comments
+      WHERE thread_id IS NOT NULL
+      ORDER BY created_at, id
+    `).all();
+    const hasTaskThreads = this.database.prepare(`
+      SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_threads'
+    `).get();
+    const aggregateThreads = hasTaskThreads
+      ? this.database.prepare(`
+          SELECT task_id, thread_id, created_at
+          FROM task_threads
+          ORDER BY created_at, task_id, thread_id
+        `).all()
+      : [];
+    const projectById = new Map(projects.map((project) => [project.id, project]));
+    const commentsByTask = new Map();
+    for (const comment of comments) {
+      const entries = commentsByTask.get(comment.task_id) ?? [];
+      entries.push(comment);
+      commentsByTask.set(comment.task_id, entries);
+    }
+    const aggregateThreadsByTask = new Map();
+    for (const thread of aggregateThreads) {
+      const entries = aggregateThreadsByTask.get(thread.task_id) ?? [];
+      entries.push(thread);
+      aggregateThreadsByTask.set(thread.task_id, entries);
+    }
+
+    const bindings = new Map();
+    const legacyTasks = [];
+    const insertWorkspace = this.database.prepare(`
+      INSERT INTO logical_workspaces (
+        id, project_id, name, kind, repo_key, branch, version, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, NULL, ?, 1, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `);
+    const rememberBinding = (workspaceId, absolutePath, observedAt) => {
+      const normalizedPath = absoluteLegacyPath(absolutePath);
+      if (!normalizedPath || bindings.has(workspaceId)) return;
+      bindings.set(workspaceId, { workspaceId, absolutePath: normalizedPath, observedAt });
+    };
+
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      for (const project of projects) {
+        this.#insertDefaultLogicalWorkspace(project);
+        rememberBinding(
+          defaultLogicalWorkspaceId(project.id),
+          project.workspace_path,
+          project.updated_at,
+        );
+      }
+
+      for (const task of tasks) {
+        const project = projectById.get(task.project_id);
+        if (!project) continue;
+        const defaultWorkspaceId = defaultLogicalWorkspaceId(project.id);
+        const projectPath = absoluteLegacyPath(project.workspace_path);
+        const worktreePath = absoluteLegacyPath(task.worktree_path);
+        let worktreeWorkspaceId = null;
+        if (worktreePath) {
+          worktreeWorkspaceId = legacyTaskWorkspaceId(task.id, "worktree");
+          insertWorkspace.run(
+            worktreeWorkspaceId,
+            task.project_id,
+            `${task.identifier} · Legacy worktree`,
+            "worktree",
+            task.worktree_branch ?? null,
+            task.created_at,
+            task.updated_at,
+          );
+          rememberBinding(worktreeWorkspaceId, worktreePath, task.updated_at);
+        }
+
+        const workspaceForThreadPath = (threadPath, sourceId, label, observedAt) => {
+          const normalizedPath = absoluteLegacyPath(threadPath);
+          if (!normalizedPath) return worktreeWorkspaceId ?? defaultWorkspaceId;
+          if (worktreePath && normalizedPath === worktreePath) return worktreeWorkspaceId;
+          if (projectPath && normalizedPath === projectPath) return defaultWorkspaceId;
+          const workspaceId = legacyTaskWorkspaceId(task.id, sourceId);
+          insertWorkspace.run(
+            workspaceId,
+            task.project_id,
+            `${task.identifier} · ${label}`,
+            "folder",
+            null,
+            task.created_at,
+            observedAt ?? task.updated_at,
+          );
+          rememberBinding(workspaceId, normalizedPath, observedAt ?? task.updated_at);
+          return workspaceId;
+        };
+
+        const threads = new Map();
+        const rememberThread = (threadId, workspaceId, observedAt) => {
+          if (typeof threadId !== "string" || threadId.trim() === "" || threads.has(threadId)) {
+            return;
+          }
+          threads.set(threadId, {
+            threadId,
+            workspaceId,
+            observedAt: observedAt ?? task.updated_at,
+          });
+        };
+        if (task.thread_id) {
+          rememberThread(
+            task.thread_id,
+            workspaceForThreadPath(
+              task.thread_workspace_path,
+              "task-thread",
+              "Legacy thread workspace",
+              task.updated_at,
+            ),
+            task.updated_at,
+          );
+        }
+        for (const comment of commentsByTask.get(task.id) ?? []) {
+          rememberThread(
+            comment.thread_id,
+            workspaceForThreadPath(
+              comment.thread_workspace_path,
+              `comment-${comment.id}`,
+              "Legacy comment workspace",
+              comment.updated_at,
+            ),
+            comment.updated_at,
+          );
+        }
+        for (const aggregate of aggregateThreadsByTask.get(task.id) ?? []) {
+          rememberThread(
+            aggregate.thread_id,
+            worktreeWorkspaceId ?? defaultWorkspaceId,
+            aggregate.created_at,
+          );
+        }
+        if (threads.size > 0) {
+          legacyTasks.push({
+            taskId: task.id,
+            workspaceId: threads.values().next().value.workspaceId,
+            observedAt: task.updated_at,
+            threads: [...threads.values()],
+          });
+        }
+      }
+      this.database.exec("COMMIT");
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
+
+    return { bindings: [...bindings.values()], tasks: legacyTasks };
+  }
+
+  updateLogicalWorkspace(id, expectedVersion, changes) {
+    const current = this.getLogicalWorkspace(id);
+    if (!current) {
+      throw new ApiError(404, "WORKSPACE_NOT_FOUND", `Workspace '${id}' does not exist`);
+    }
+    if (current.version !== expectedVersion) {
+      throw new ApiError(409, "VERSION_CONFLICT", "Workspace was changed by another client", {
+        expectedVersion,
+        actualVersion: current.version,
+      });
+    }
+    if (changes.projectId !== undefined && !this.getProject(changes.projectId)) {
+      throw new ApiError(404, "PROJECT_NOT_FOUND", `Project '${changes.projectId}' does not exist`);
+    }
+    const columns = {
+      projectId: "project_id",
+      name: "name",
+      kind: "kind",
+      repoKey: "repo_key",
+      branch: "branch",
+    };
+    const assignments = [];
+    const values = [];
+    for (const [field, value] of Object.entries(changes)) {
+      assignments.push(`${columns[field]} = ?`);
+      values.push(value);
+    }
+    assignments.push("version = version + 1", "updated_at = ?");
+    values.push(now(), id, expectedVersion);
+    const result = this.database.prepare(`
+      UPDATE logical_workspaces
+      SET ${assignments.join(", ")}
+      WHERE id = ? AND version = ?
+    `).run(...values);
+    if (result.changes !== 1) {
+      const latest = this.getLogicalWorkspace(id);
+      if (!latest) {
+        throw new ApiError(404, "WORKSPACE_NOT_FOUND", `Workspace '${id}' does not exist`);
+      }
+      throw new ApiError(409, "VERSION_CONFLICT", "Workspace was changed by another client", {
+        expectedVersion,
+        actualVersion: latest.version,
+      });
+    }
+    return this.getLogicalWorkspace(id);
   }
 
   addProjectLabel(projectId, label) {
@@ -1668,8 +2238,8 @@ export class TaskboardDatabase {
           WHEN 'backlog' THEN 1
           WHEN 'todo' THEN 2
           WHEN 'in_progress' THEN 3
-          WHEN 'in_review' THEN 4
-          WHEN 'blocked' THEN 5
+          WHEN 'blocked' THEN 4
+          WHEN 'in_review' THEN 5
           WHEN 'done' THEN 6
           WHEN 'canceled' THEN 7
         END,
@@ -1681,8 +2251,17 @@ export class TaskboardDatabase {
     const commentsByTask = this.#commentsForTaskActivity(rows.map((row) => row.id));
     const activitiesByTask = this.#activitiesForTasks(rows.map((row) => row.id));
     const previewImagesByTask = this.#taskPreviewImages(rows.map((row) => row.id));
+    const relationsByTask = this.#relationsForTasks(rows);
     return rows.map((row) => attachTaskActivity(
-      this.#taskWithRelations(row),
+      Object.assign(taskFromRow(row), {
+        relations: relationsByTask.get(row.id) ?? {
+          parent: null,
+          subIssues: [],
+          blockedBy: [],
+          blocks: [],
+          related: [],
+        },
+      }),
       commentsByTask.get(row.id) ?? [],
       activitiesByTask.get(row.id) ?? [],
       previewImagesByTask.get(row.id) ?? null,
@@ -1700,6 +2279,7 @@ export class TaskboardDatabase {
   }
 
   createTask(input) {
+    assertTaskCompletionAuthorized(input.actor, input.status);
     this.database.exec("BEGIN IMMEDIATE");
     try {
       const project = this.database.prepare(`
@@ -1731,7 +2311,7 @@ export class TaskboardDatabase {
       `).get(prefix.length + 2, `${prefix}-[0-9]*`).number;
       const number = Math.max(project.next_task_number, maximum === null ? 1 : maximum + 1);
       const identifier = `${prefix}-${number}`;
-      const id = randomUUID();
+      const id = input.id ?? randomUUID();
       const timestamp = now();
       let sortOrder = input.sortOrder;
       if (sortOrder === undefined) {
@@ -1801,6 +2381,9 @@ export class TaskboardDatabase {
   }
 
   updateTask(id, version, changes, threadId, threadBinding, actor) {
+    if (Object.hasOwn(changes, "status")) {
+      assertTaskCompletionAuthorized(actor, changes.status);
+    }
     const current = this.#requireTask(id);
     this.#requireVersion(current, version);
     const activityChanges = taskFieldChanges(current, changes);
@@ -1940,6 +2523,7 @@ export class TaskboardDatabase {
   }
 
   moveTask(id, version, status, sortOrder, threadId, threadBinding, actor) {
+    assertTaskCompletionAuthorized(actor, status);
     const current = this.#requireTask(id);
     this.#requireVersion(current, version);
     if (current.archivedAt !== null) {
@@ -2206,7 +2790,7 @@ export class TaskboardDatabase {
 
   createComment(taskId, input) {
     const task = this.#requireTask(taskId);
-    const id = randomUUID();
+    const id = input.id ?? randomUUID();
     const timestamp = now();
     this.database.prepare(`
       INSERT INTO comments (
@@ -2299,6 +2883,90 @@ export class TaskboardDatabase {
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(input.id, comment.taskId, comment.id, input.filename, input.contentType, input.size, now());
     return this.getAttachment(input.id);
+  }
+
+  createAttachmentIdempotently({
+    scope,
+    key,
+    requestFingerprint,
+    id,
+    taskId,
+    commentId = null,
+    filename,
+    contentType,
+    size,
+  }) {
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const existingIdempotency = this.getIdempotency(scope, key);
+      if (
+        existingIdempotency
+        && existingIdempotency.request_fingerprint !== requestFingerprint
+      ) {
+        throw new ApiError(
+          409,
+          "IDEMPOTENCY_CONFLICT",
+          "Idempotency-Key was already used with a different attachment",
+        );
+      }
+
+      let expectedTaskId = taskId;
+      if (commentId === null) {
+        this.#requireTask(taskId);
+      } else {
+        const comment = this.#requireComment(commentId);
+        expectedTaskId = comment.taskId;
+        if (taskId !== undefined && taskId !== expectedTaskId) {
+          throw new ApiError(
+            409,
+            "ATTACHMENT_TARGET_CONFLICT",
+            "Attachment task and comment targets do not match",
+          );
+        }
+      }
+
+      const resourceId = existingIdempotency?.resource_id ?? id;
+      let attachment = this.getAttachment(resourceId);
+      const repaired = attachment !== null;
+      if (attachment) {
+        const matches = attachment.id === id
+          && attachment.taskId === expectedTaskId
+          && attachment.commentId === commentId
+          && attachment.filename === filename
+          && attachment.contentType === contentType
+          && attachment.size === size;
+        if (!matches) {
+          throw new ApiError(
+            409,
+            "IDEMPOTENCY_CONFLICT",
+            "Idempotency-Key resolves to different attachment metadata",
+          );
+        }
+      } else {
+        this.database.prepare(`
+          INSERT INTO attachments (
+            id, task_id, comment_id, filename, content_type, size, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(id, expectedTaskId, commentId, filename, contentType, size, now());
+        attachment = this.getAttachment(id);
+      }
+
+      if (!existingIdempotency) {
+        this.database.prepare(`
+          INSERT INTO idempotency_keys (
+            scope, key, request_fingerprint, resource_id, created_at
+          ) VALUES (?, ?, ?, ?, ?)
+        `).run(scope, key, requestFingerprint, attachment.id, now());
+      }
+      this.database.exec("COMMIT");
+      return {
+        attachment,
+        replayed: Boolean(existingIdempotency) || repaired,
+      };
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   getAttachment(id) {
@@ -2410,6 +3078,105 @@ export class TaskboardDatabase {
       WHERE comment_id = ?
       ORDER BY created_at, id
     `).all(commentId).map(attachmentFromRow);
+  }
+
+  #relationsForTasks(taskRows) {
+    const taskIds = taskRows.map((row) => row.id);
+    const relationsByTask = new Map(taskIds.map((taskId) => [taskId, {
+      parent: null,
+      subIssues: [],
+      blockedBy: [],
+      blocks: [],
+      related: [],
+    }]));
+    if (taskIds.length === 0) return relationsByTask;
+
+    const returnedTaskIds = new Set(taskIds);
+    const relationRows = new Map();
+    for (let offset = 0; offset < taskIds.length; offset += 350) {
+      const chunk = taskIds.slice(offset, offset + 350);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.database.prepare(`
+        SELECT relation_type, source_task_id, target_task_id
+        FROM task_relations
+        WHERE source_task_id IN (${placeholders})
+          OR target_task_id IN (${placeholders})
+      `).all(...chunk, ...chunk);
+      for (const row of rows) {
+        relationRows.set(
+          `${row.relation_type}\u0000${row.source_task_id}\u0000${row.target_task_id}`,
+          row,
+        );
+      }
+    }
+
+    const taskRowById = new Map(taskRows.map((row) => [row.id, row]));
+    const missingIds = new Set();
+    for (const relation of relationRows.values()) {
+      if (!taskRowById.has(relation.source_task_id)) missingIds.add(relation.source_task_id);
+      if (!taskRowById.has(relation.target_task_id)) missingIds.add(relation.target_task_id);
+    }
+    const missing = [...missingIds];
+    for (let offset = 0; offset < missing.length; offset += 400) {
+      const chunk = missing.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.database.prepare(`
+        SELECT * FROM tasks WHERE id IN (${placeholders})
+      `).all(...chunk);
+      for (const row of rows) taskRowById.set(row.id, row);
+    }
+
+    const relationOrder = new Map(
+      [...taskRowById.values()]
+        .sort((left, right) => (
+          left.sort_order - right.sort_order
+          || left.created_at.localeCompare(right.created_at)
+          || left.id.localeCompare(right.id)
+        ))
+        .map((row, index) => [row.id, index]),
+    );
+    const summary = (taskId) => {
+      const row = taskRowById.get(taskId);
+      return row ? taskRelationSummaryFromRow(row) : null;
+    };
+
+    for (const relation of relationRows.values()) {
+      const source = summary(relation.source_task_id);
+      const target = summary(relation.target_task_id);
+      if (!source || !target) continue;
+      if (relation.relation_type === "parent") {
+        if (returnedTaskIds.has(relation.target_task_id)) {
+          relationsByTask.get(relation.target_task_id).parent = source;
+        }
+        if (returnedTaskIds.has(relation.source_task_id)) {
+          relationsByTask.get(relation.source_task_id).subIssues.push(target);
+        }
+      } else if (relation.relation_type === "blocks") {
+        if (returnedTaskIds.has(relation.target_task_id)) {
+          relationsByTask.get(relation.target_task_id).blockedBy.push(source);
+        }
+        if (returnedTaskIds.has(relation.source_task_id)) {
+          relationsByTask.get(relation.source_task_id).blocks.push(target);
+        }
+      } else if (relation.relation_type === "related") {
+        if (returnedTaskIds.has(relation.source_task_id)) {
+          relationsByTask.get(relation.source_task_id).related.push(target);
+        }
+        if (returnedTaskIds.has(relation.target_task_id)) {
+          relationsByTask.get(relation.target_task_id).related.push(source);
+        }
+      }
+    }
+
+    for (const relations of relationsByTask.values()) {
+      for (const field of ["subIssues", "blockedBy", "blocks", "related"]) {
+        relations[field].sort((left, right) => (
+          (relationOrder.get(left.id) ?? Number.MAX_SAFE_INTEGER)
+          - (relationOrder.get(right.id) ?? Number.MAX_SAFE_INTEGER)
+        ));
+      }
+    }
+    return relationsByTask;
   }
 
   #taskWithRelations(row) {

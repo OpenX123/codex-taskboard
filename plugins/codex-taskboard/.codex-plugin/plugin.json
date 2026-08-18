@@ -1,0 +1,26 @@
+{
+  "name": "codex-taskboard",
+  "version": "2.0.0-beta.1",
+  "description": "Manage local Codex Taskboard projects, tasks, execution state, comments, and thread links from Codex.",
+  "author": {
+    "name": "OpenX123",
+    "url": "https://github.com/OpenX123"
+  },
+  "homepage": "https://github.com/OpenX123/codex-taskboard",
+  "repository": "https://github.com/OpenX123/codex-taskboard",
+  "license": "Apache-2.0",
+  "keywords": ["codex", "taskboard", "kanban", "tasks", "local-first"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Codex Taskboard",
+    "shortDescription": "Manage Taskboard work safely from Codex.",
+    "longDescription": "Open the board, inspect projects and tasks, claim approved work, update task details, add comments, and link the current Codex thread through a narrow local MCP bridge.",
+    "developerName": "OpenX123",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "websiteURL": "https://github.com/OpenX123/codex-taskboard",
+    "brandColor": "#6366F1",
+    "defaultPrompt": ["Show my active Taskboard work and help me choose the next approved task."]
+  },
+  "mcpServers": "./.mcp.json"
+}

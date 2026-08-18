@@ -10,6 +10,10 @@ const detailSource = await readFile(new URL("../web/src/components/TaskDetail.ts
 const labelPickerSource = await readFile(new URL("../web/src/components/LabelPicker.tsx", import.meta.url), "utf8");
 const pendingAttachmentsSource = await readFile(new URL("../web/src/components/PendingAttachments.tsx", import.meta.url), "utf8");
 const labelsSource = await readFile(new URL("../web/src/labels.ts", import.meta.url), "utf8");
+const legacyLocalStateSource = await readFile(
+  new URL("../web/src/legacyLocalState.ts", import.meta.url),
+  "utf8",
+);
 
 test("the project switcher merges live Codex projects with persisted Taskboard projects", () => {
   assert.match(appSource, /hostContext\?\.projects \?\? \[\]/);
@@ -21,22 +25,25 @@ test("the project switcher merges live Codex projects with persisted Taskboard p
   assert.match(apiSource, /export async function createProject/);
 });
 
-test("each device stores an independent workspace path for every project", () => {
-  assert.match(appSource, /const DEVICE_WORKSPACE_PATHS_KEY = "taskboard\.deviceWorkspacePaths\.v1"/);
-  assert.match(appSource, /function readDeviceWorkspacePaths\(\)/);
+test("formal companion paths come from runtime bindings while legacy embeds stay isolated", () => {
+  assert.match(legacyLocalStateSource, /DEVICE_WORKSPACE_PATHS_KEY = "taskboard\.deviceWorkspacePaths\.v1"/);
+  assert.match(legacyLocalStateSource, /if \(isFormalCompanionRuntime\(target\)\) return \{\}/);
+  assert.match(legacyLocalStateSource, /if \(isFormalCompanionRuntime\(target\)\) return false/);
   assert.match(appSource, /rememberDeviceWorkspacePath/);
   assert.match(appSource, /const \[nextProjects, metadata, workspaces\] = await Promise\.all\(\[/);
-  assert.match(appSource, /listDeviceWorkspaces\(signal\)/);
-  assert.match(appSource, /const selectedDeviceWorkspacePath = selectedProjectId === GLOBAL_PROJECT_ID[\s\S]*?: deviceWorkspacePaths\[selectedProjectId\]/);
+  assert.match(appSource, /formalCompanion[\s\S]*?Promise\.resolve<Record<string, string>>\(\{\}\)[\s\S]*?: listDeviceWorkspaces\(signal\)/);
+  assert.match(appSource, /formalRuntimeWorkspacePaths[\s\S]*?runtimeSnapshot\.bindings\.find/);
+  assert.match(appSource, /const selectedDeviceWorkspacePath = formalCompanion[\s\S]*?deviceWorkspacePaths\[selectedProjectId\]/);
   assert.match(appSource, /listDevelopmentContexts\([\s\S]*?selectedDeviceWorkspacePath,[\s\S]*?\)/);
   assert.match(apiSource, /query\.set\("workspacePath", workspacePath\)/);
   assert.match(apiSource, /\/api\/device-workspaces/);
 });
 
 test("imported Codex projects persist their exact device identity", () => {
-  assert.match(appSource, /const PROJECT_CODEX_IDENTITIES_KEY = "taskboard\.projectCodexIdentities\.v1"/);
+  assert.match(legacyLocalStateSource, /PROJECT_CODEX_IDENTITIES_KEY = "taskboard\.projectCodexIdentities\.v1"/);
   assert.match(appSource, /codexProjectId: project\.id,[\s\S]*?codexProjectKind: project\.projectKind,[\s\S]*?codexHostId: project\.hostId,[\s\S]*?workspacePath: project\.workspacePath/);
-  assert.match(appSource, /setProjectCodexIdentities[\s\S]*?PROJECT_CODEX_IDENTITIES_KEY/);
+  assert.match(appSource, /formalRuntimeCodexIdentities[\s\S]*?binding\.codexProjectId[\s\S]*?binding\.codexHostId/);
+  assert.match(appSource, /writeLegacyProjectCodexIdentities\(next\)/);
 });
 
 test("project selection starts from the route or recent projects and updates the route", () => {
@@ -122,7 +129,8 @@ test("embedded mode omits the app navigation and keeps a draggable header region
 });
 
 test("realtime updates remain active on the project home and reconcile after reconnecting", () => {
-  assert.match(appSource, /useEffect\(\(\) => \{\s*const source = new EventSource\(resolveTaskboardUrl\("\/api\/events"\)\)/);
+  assert.match(appSource, /const unsubscribe = subscribeTaskboardEvents\(\{\s*path: "\/api\/events"/);
   assert.match(appSource, /event\.type\.startsWith\("task\."\)[\s\S]*?scheduleRefresh\(\{ projects: true, tasks: affectsSelectedProject \}\)/);
-  assert.match(appSource, /source\.onopen = \(\) => \{[\s\S]*?scheduleRefresh\(\{ projects: true, tasks: Boolean\(selectedProjectId\) \}\)/);
+  assert.match(appSource, /onOpen: \(\) => \{[\s\S]*?scheduleRefresh\(\{ projects: true, tasks: Boolean\(selectedProjectId\) \}\)/);
+  assert.match(appSource, /window\.clearTimeout\(refreshTimer\);\s*unsubscribe\(\)/);
 });

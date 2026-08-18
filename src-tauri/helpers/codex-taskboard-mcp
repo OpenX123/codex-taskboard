@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+HELPER_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+NODE="$HELPER_DIR/node"
+ADAPTER="$HELPER_DIR/../Resources/app/plugins/codex-taskboard/bin/codex-taskboard-mcp.mjs"
+
+if [ ! -x "$NODE" ]; then
+  echo "Codex Taskboard bundled Node is missing or not executable." >&2
+  exit 78
+fi
+if [ ! -f "$ADAPTER" ]; then
+  echo "Codex Taskboard MCP adapter is missing." >&2
+  exit 78
+fi
+
+exec "$NODE" "$ADAPTER" "$@"

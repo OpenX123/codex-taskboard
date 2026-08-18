@@ -1,40 +1,36 @@
 # Privacy
 
-Codex Taskboard is a local-first application. Its desktop launcher runs the
-Taskboard service on the local computer and does not send Taskboard content or
-usage telemetry to the project maintainers.
+Codex Taskboard `2.0.0-beta.1` is a local-first, single-user application. It does not include project-maintainer analytics and does not upload task content or runtime observations.
 
-## Data stored on the computer
+## Data stored locally
 
-On Windows, Codex Taskboard stores its database, attachments, launcher runtime
-file, and independent Codex browser profile under:
+The companion stores two separate SQLite databases:
 
-`%APPDATA%\Codex Taskboard`
+- `taskboard.sqlite` contains business data: projects, tasks, comments, attachment metadata, labels, relations, and logical workspaces.
+- `runtime.sqlite` contains device-local workspace bindings and absolute paths, executions, thread links, and App Server source/snapshot state.
 
-Launcher logs are stored under:
+The owner-only runtime descriptor contains the loopback origin, process and protocol metadata, and a randomly generated owner bearer token for the CLI and MCP helper. That owner token is never injected into the WebView. The Tauri main window obtains a separate per-launch WebView token through a command restricted to the expected window label and companion origin. Neither token is stored in a URL, web storage, or ordinary diagnostic logs.
 
-`%LOCALAPPDATA%\Codex Taskboard\Logs`
+## Codex boundary
 
-The launcher also installs the bundled `manage-taskboard` Skill in the current
-user's `.agents\skills\manage-taskboard` directory.
+The production app does not:
+
+- modify `app.asar` or the installed Codex application;
+- use CDP, DOM selectors, CSP bypass, or renderer injection;
+- launch an independent Codex browser profile;
+- copy Codex cookies, login data, or private databases;
+- start Codex turns or silently approve tools from the floating panel.
+
+The in-tree App Server adapter communicates over a child process's stdio JSONL transport, but automatic observation is disabled in the first public beta because the cross-process feed did not pass its reliability gate. Agent Activity uses explicit Skill/MCP reports and marks the automatic source unavailable. Task data remains fully usable.
 
 ## Network activity
 
-- The desktop app uses a loopback-only HTTP service to connect the embedded
-  panel, the launcher, and `taskctl` on the same computer.
-- The updater checks this project's GitHub Releases endpoint for available
-  versions.
-- The official Codex application and Codex CLI use OpenAI services under the
-  user's existing OpenAI account and OpenAI's terms.
-- Cloud collaboration is optional. When a user configures it, Taskboard data is
-  sent to the deployment selected by that user.
-- Some workflow catalog icons can be loaded from their published websites.
+The beta service listens only on `127.0.0.1` or `::1`. The desktop updater reads the beta feed from `OpenX123/homebrew-tap`; signed release assets come from `OpenX123/codex-taskboard`. The Codex plugin marketplace is installed from the Codex Taskboard repository.
 
-Codex Taskboard does not include advertising or a project-maintainer analytics
-service.
+Cloud synchronization is not enabled in this beta. Absolute paths, local thread mappings, prompts, bearer tokens, and logs are not sent to a project-operated cloud service.
 
-## Removing data
+## Uninstall and removal
 
-Uninstalling the Windows application removes the installed program but keeps
-user data and the installed Skill. See
-[Windows uninstall](docs/windows-uninstall.md) for the optional manual cleanup.
+Normal uninstall keeps user data. A future purge command must first create and verify a backup and then require explicit confirmation. Removing the Codex plugin does not remove task data.
+
+Security and privacy reports can be filed at the public repository without including task content, credentials, absolute paths, or private logs.

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+HELPER_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+NODE="$HELPER_DIR/node"
+CLI="$HELPER_DIR/../Resources/app/cli/taskboard.mjs"
+
+if [ ! -x "$NODE" ]; then
+  echo "Codex Taskboard bundled Node is missing or not executable." >&2
+  exit 78
+fi
+if [ ! -f "$CLI" ]; then
+  echo "Codex Taskboard CLI is missing." >&2
+  exit 78
+fi
+
+exec "$NODE" "$CLI" "$@"

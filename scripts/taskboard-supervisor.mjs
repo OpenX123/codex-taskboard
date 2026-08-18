@@ -78,7 +78,7 @@ export function createTaskboardSupervisor({
       });
       started.once("exit", (code, signal) => {
         if (child === started) child = null;
-        if (!stopping && !detached && code !== 0) onUnexpectedExit(code, signal);
+        if (!stopping && !detached) onUnexpectedExit(code, signal);
       });
 
       try {

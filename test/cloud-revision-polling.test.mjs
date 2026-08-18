@@ -227,7 +227,9 @@ test("the app connects the selected realtime transport without reloading the pag
   assert.match(appSource, /getRevisionPollingInterval\(taskboardMetadata\)/);
   assert.match(appSource, /createRevisionPoller\(\{/);
   assert.match(appSource, /controller\.abort\(\);\s*poller\.stop\(\)/);
-  assert.match(appSource, /new EventSource\(resolveTaskboardUrl\("\/api\/events"\)\)/);
+  assert.match(appSource, /subscribeTaskboardEvents\(\{\s*path: "\/api\/events"/);
+  assert.match(appSource, /window\.clearTimeout\(refreshTimer\);\s*unsubscribe\(\)/);
+  assert.match(apiSource, /fetchTaskboard\(options\.path,[\s\S]*?Accept: "text\/event-stream"/);
   assert.doesNotMatch(appSource, /location\.reload\(/);
 
   const pollingEffect = appSource.slice(

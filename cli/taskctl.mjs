@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -12,6 +13,10 @@ import {
   isTaskPriority,
   isTaskStatus,
 } from "../shared/domain.mjs";
+import {
+  defaultRuntimeDescriptorPath,
+  readRuntimeDescriptor,
+} from "../plugins/codex-taskboard/lib/runtime-descriptor.mjs";
 
 export const SCHEMA_VERSION = 2;
 export const DEFAULT_API_URL = "http://127.0.0.1:47823";
@@ -27,7 +32,7 @@ const GLOBAL_OPTIONS = new Set(["runtime-file"]);
 
 const COMMAND_OPTIONS = new Map([
   ["project list", new Set(["json"])],
-  ["project create", new Set(["id", "name", "workspace-path", "json"])],
+  ["project create", new Set(["id", "name", "workspace-path", "idempotency-key", "json"])],
   ["project map", new Set(["workspace-path", "json"])],
   ["cloud login", new Set(["url", "actor-name", "json"])],
   ["cloud status", new Set(["json"])],
@@ -52,6 +57,7 @@ const COMMAND_OPTIONS = new Map([
       "due-date",
       "recurrence-interval",
       "recurrence-unit",
+      "idempotency-key",
       "json",
     ]),
   ],
@@ -93,12 +99,41 @@ const COMMAND_OPTIONS = new Map([
   ["issue restore", new Set(["thread-id", "if-version", "json"])],
   ["issue relation", new Set(["type", "issue", "thread-id", "if-version", "json"])],
   ["comment list", new Set(["json"])],
-  ["comment add", new Set(["body", "thread-id", "json"])],
+  ["comment add", new Set(["body", "thread-id", "idempotency-key", "json"])],
   ["comment update", new Set(["body", "thread-id", "if-version", "json"])],
   ["comment delete", new Set(["thread-id", "if-version", "json"])],
   ["attachment download", new Set(["output", "json"])],
-  ["attachment upload", new Set(["file", "task", "comment", "content-type", "json"])],
+  ["attachment upload", new Set(["file", "task", "comment", "content-type", "idempotency-key", "json"])],
   ["context current", new Set(["cwd", "json"])],
+]);
+
+export const LEGACY_COMPAT_COMMANDS = Object.freeze([
+  "cloud login",
+  "cloud status",
+  "cloud logout",
+  "project map",
+  "context current",
+]);
+
+const LEGACY_COMPAT_OPTIONS = new Map([
+  ["project create", ["workspace-path"]],
+  ["issue create", ["thread-id", "git-branch", "worktree-path", "worktree-branch"]],
+  ["issue update", ["thread-id", "git-branch", "worktree-path", "worktree-branch"]],
+  ["issue move", [
+    "thread-id",
+    "binding-thread-id",
+    "binding-codex-project-id",
+    "binding-codex-project-kind",
+    "binding-codex-host-id",
+    "binding-workspace-path",
+    "clear-binding-thread",
+  ]],
+  ["issue archive", ["thread-id"]],
+  ["issue restore", ["thread-id"]],
+  ["issue relation", ["thread-id"]],
+  ["comment add", ["thread-id"]],
+  ["comment update", ["thread-id"]],
+  ["comment delete", ["thread-id"]],
 ]);
 
 class TaskctlError extends Error {
@@ -177,7 +212,13 @@ export async function main(argv = process.argv.slice(2), overrides = {}) {
   try {
     const parsed = parseArgs(argv);
     const result = await execute(parsed, overrides);
-    writeJson(stdout, { ...result, schemaVersion: SCHEMA_VERSION });
+    const command = `${parsed.resource ?? ""} ${parsed.action ?? ""}`.trim();
+    const legacyCompat = usesLegacyCompatibility(
+      command,
+      parsed.options,
+      overrides.env ?? process.env,
+    );
+    writeJson(stdout, legacyCompat ? { ...result, schemaVersion: SCHEMA_VERSION } : result);
     return 0;
   } catch (error) {
     const normalized = normalizeError(error);
@@ -205,32 +246,55 @@ async function execute(parsed, overrides) {
     );
   }
   validateOptions(parsed.options, allowedOptions);
+  if (command === "cloud login" || command === "cloud status" || command === "cloud logout") {
+    throw new TaskctlError(
+      "Cloud collaboration is not available in Codex Taskboard 2.0 beta",
+      { code: "CLOUD_NOT_AVAILABLE_IN_BETA", exitCode: 2 },
+    );
+  }
 
-  const processEnv = overrides.env ?? process.env;
-  const env = parsed.options["runtime-file"] === undefined
-    ? processEnv
-    : { ...processEnv, CODEX_TASKBOARD_RUNTIME_FILE: parsed.options["runtime-file"] };
-  const usesCompanionControl = command.startsWith("cloud ") || command === "project map";
+  const env = overrides.env ?? process.env;
+  const legacyCompat = usesLegacyCompatibility(command, parsed.options, env);
+  if (legacyCompat && parsed.options["idempotency-key"] !== undefined) {
+    throw usageError("--idempotency-key is available only for authenticated /v1 create requests");
+  }
+  const connection = await resolveTaskboardConnection(env, overrides, {
+    legacyRuntimeFile: parsed.options["runtime-file"],
+    requireDescriptor: !legacyCompat,
+  });
+  const usesCompanionControl = LEGACY_COMPAT_COMMANDS.includes(command);
+  let baseUrl = connection.baseUrl;
+  if (legacyCompat && (usesCompanionControl || env.CODEX_TASKBOARD_COMPANION_URL !== undefined)) {
+    baseUrl = await resolveCompanionUrl(
+      env,
+      env.CODEX_TASKBOARD_URL ?? connection.baseUrl,
+    );
+  } else if (legacyCompat && env.CODEX_TASKBOARD_URL !== undefined) {
+    baseUrl = env.CODEX_TASKBOARD_URL;
+  }
+  const authorization = authorizationForBase(connection, baseUrl);
   const api = createApiClient(overrides, {
-    baseUrl: usesCompanionControl || env.CODEX_TASKBOARD_COMPANION_URL !== undefined
-      ? await resolveCompanionUrl(env, overrides)
-      : await resolveTaskboardBaseUrl(env, overrides),
+    baseUrl,
+    protocolVersion: legacyCompat ? null : 1,
+    ...authorization,
   });
   switch (command) {
     case "project list":
       expectOperandCount(parsed, 0);
-      return api.request("GET", "/api/projects");
+      return api.request("GET", legacyCompat ? "/api/projects" : "/v1/projects");
     case "project create":
       expectOperandCount(parsed, 0);
-      return api.request("POST", "/api/projects", {
+      return api.request("POST", legacyCompat ? "/api/projects" : "/v1/projects", {
         ...optionalField("id", parsed.options.id),
         name: requiredOption(parsed.options, "name"),
-        ...optionalField(
+        ...(legacyCompat ? optionalField(
           "workspacePath",
           parsed.options["workspace-path"] === undefined
             ? undefined
             : resolveInputPath(parsed.options["workspace-path"], overrides),
-        ),
+        ) : {}),
+      }, legacyCompat ? {} : {
+        idempotencyKey: createIdempotencyKey(parsed.options["idempotency-key"], overrides),
       });
     case "project map":
       expectOperandCount(parsed, 1);
@@ -260,25 +324,25 @@ async function execute(parsed, overrides) {
       return api.request("DELETE", "/api/local/cloud-session");
     case "issue list":
       expectOperandCount(parsed, 0);
-      return listIssues(api, parsed.options);
+      return listIssues(api, parsed.options, legacyCompat);
     case "issue get":
       expectOperandCount(parsed, 1);
-      return api.request("GET", taskPath(parsed.operands[0]));
+      return api.request("GET", taskPath(parsed.operands[0], legacyCompat));
     case "issue create":
       expectOperandCount(parsed, 0);
-      return createIssue(api, parsed.options, overrides);
+      return createIssue(api, parsed.options, overrides, legacyCompat);
     case "issue update":
       expectOperandCount(parsed, 1);
-      return updateIssue(api, parsed.operands[0], parsed.options, overrides);
+      return updateIssue(api, parsed.operands[0], parsed.options, overrides, legacyCompat);
     case "issue move":
       expectOperandCount(parsed, 1);
-      return moveIssue(api, parsed.operands[0], parsed.options, overrides);
+      return moveIssue(api, parsed.operands[0], parsed.options, overrides, legacyCompat);
     case "issue archive":
       expectOperandCount(parsed, 1);
-      return archiveIssue(api, parsed.operands[0], parsed.options, overrides, "archive");
+      return archiveIssue(api, parsed.operands[0], parsed.options, overrides, "archive", legacyCompat);
     case "issue restore":
       expectOperandCount(parsed, 1);
-      return archiveIssue(api, parsed.operands[0], parsed.options, overrides, "restore");
+      return archiveIssue(api, parsed.operands[0], parsed.options, overrides, "restore", legacyCompat);
     case "issue relation":
       expectOperandCount(parsed, 2);
       return mutateIssueRelation(
@@ -287,35 +351,38 @@ async function execute(parsed, overrides) {
         parsed.operands[1],
         parsed.options,
         overrides,
+        legacyCompat,
       );
     case "comment list":
       expectOperandCount(parsed, 1);
-      return api.request("GET", `${taskPath(parsed.operands[0])}/comments`);
+      return api.request("GET", `${taskPath(parsed.operands[0], legacyCompat)}/comments`);
     case "comment add":
       expectOperandCount(parsed, 1);
-      return api.request("POST", `${taskPath(parsed.operands[0])}/comments`, {
+      return api.request("POST", `${taskPath(parsed.operands[0], legacyCompat)}/comments`, {
         body: requiredOption(parsed.options, "body"),
-        threadId: resolveThreadId(parsed.options, overrides),
+        ...(legacyCompat ? { threadId: resolveThreadId(parsed.options, overrides) } : {}),
+      }, legacyCompat ? {} : {
+        idempotencyKey: createIdempotencyKey(parsed.options["idempotency-key"], overrides),
       });
     case "comment update":
       expectOperandCount(parsed, 1);
-      return api.request("PATCH", commentPath(parsed.operands[0]), {
+      return api.request("PATCH", commentPath(parsed.operands[0], legacyCompat), {
         body: requiredOption(parsed.options, "body"),
-        threadId: resolveThreadId(parsed.options, overrides),
+        ...(legacyCompat ? { threadId: resolveThreadId(parsed.options, overrides) } : {}),
         version: explicitVersion(parsed.options["if-version"]),
       });
     case "comment delete":
       expectOperandCount(parsed, 1);
-      return api.request("DELETE", commentPath(parsed.operands[0]), {
-        threadId: resolveThreadId(parsed.options, overrides),
+      return api.request("DELETE", commentPath(parsed.operands[0], legacyCompat), {
+        ...(legacyCompat ? { threadId: resolveThreadId(parsed.options, overrides) } : {}),
         version: explicitVersion(parsed.options["if-version"]),
       });
     case "attachment download":
       expectOperandCount(parsed, 1);
-      return downloadAttachment(api, parsed.operands[0], parsed.options, overrides);
+      return downloadAttachment(api, parsed.operands[0], parsed.options, overrides, legacyCompat);
     case "attachment upload":
       expectOperandCount(parsed, 0);
-      return uploadAttachment(api, parsed.options, overrides);
+      return uploadAttachment(api, parsed.options, overrides, legacyCompat);
     case "context current":
       expectOperandCount(parsed, 0);
       return currentContext(api, parsed.options, overrides);
@@ -324,7 +391,12 @@ async function execute(parsed, overrides) {
   }
 }
 
-function createApiClient(overrides, { baseUrl: explicitBaseUrl } = {}) {
+function createApiClient(overrides, {
+  baseUrl: explicitBaseUrl,
+  bearerToken = null,
+  bearerOrigin = null,
+  protocolVersion = null,
+} = {}) {
   const fetchImplementation = overrides.fetch ?? globalThis.fetch;
   if (typeof fetchImplementation !== "function") {
     throw new TaskctlError("fetch is not available", {
@@ -333,40 +405,67 @@ function createApiClient(overrides, { baseUrl: explicitBaseUrl } = {}) {
     });
   }
 
-  const env = overrides.env ?? process.env;
   const baseUrl = normalizeBaseUrl(explicitBaseUrl ?? DEFAULT_API_URL);
 
+  function requestSecurity(url) {
+    const authorized = Boolean(bearerToken && bearerOrigin && url.origin === bearerOrigin);
+    return {
+      headers: authorized ? { authorization: `Bearer ${bearerToken}` } : {},
+      redirect: authorized ? "manual" : "follow",
+    };
+  }
+
+  function redactBearer(value) {
+    if (!bearerToken || value === undefined || value === null) return value;
+    if (typeof value === "string") {
+      return value.includes(bearerToken)
+        ? value.split(bearerToken).join("[REDACTED]")
+        : value;
+    }
+    if (Array.isArray(value)) return value.map(redactBearer);
+    if (typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactBearer(entry)]));
+    }
+    return value;
+  }
+
   return {
-    async request(method, pathname, body) {
+    async request(method, pathname, body, { idempotencyKey } = {}) {
       let response;
       try {
-        response = await fetchImplementation(resolveApiUrl(baseUrl, pathname), {
+        const url = resolveApiUrl(baseUrl, pathname);
+        const security = requestSecurity(url);
+        response = await fetchImplementation(url, {
           method,
           headers: {
             accept: "application/json",
             "x-taskboard-client": "taskctl",
+            ...(protocolVersion === null ? {} : { "x-taskboard-protocol": String(protocolVersion) }),
+            ...security.headers,
+            ...(idempotencyKey === undefined ? {} : { "idempotency-key": idempotencyKey }),
             ...(body === undefined ? {} : { "content-type": "application/json" }),
           },
+          redirect: security.redirect,
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         });
       } catch (error) {
         throw new TaskctlError(`Cannot reach taskboard service at ${baseUrl}`, {
           code: "SERVICE_UNAVAILABLE",
           exitCode: 3,
-          details: error instanceof Error ? error.message : String(error),
+          details: redactBearer(error instanceof Error ? error.message : String(error)),
         });
       }
 
       const payload = await readResponse(response);
       if (!response.ok) {
         const apiError = extractApiError(payload, response.status);
-        throw new TaskctlError(apiError.message, {
+        throw new TaskctlError(redactBearer(apiError.message), {
           code: apiError.code,
           exitCode: response.status === 409 ? 5 : 4,
-          details: apiError.details,
+          details: redactBearer(apiError.details),
         });
       }
-      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      if (!payload || typeof payload !== "object") {
         throw new TaskctlError("Taskboard service returned an invalid JSON response", {
           code: "INVALID_RESPONSE",
           exitCode: 4,
@@ -377,27 +476,32 @@ function createApiClient(overrides, { baseUrl: explicitBaseUrl } = {}) {
     async download(pathname) {
       let response;
       try {
-        response = await fetchImplementation(resolveApiUrl(baseUrl, pathname), {
+        const url = resolveApiUrl(baseUrl, pathname);
+        const security = requestSecurity(url);
+        response = await fetchImplementation(url, {
           headers: {
             accept: "*/*",
             "x-taskboard-client": "taskctl",
+            ...(protocolVersion === null ? {} : { "x-taskboard-protocol": String(protocolVersion) }),
+            ...security.headers,
           },
+          redirect: security.redirect,
         });
       } catch (error) {
         throw new TaskctlError(`Cannot reach taskboard service at ${baseUrl}`, {
           code: "SERVICE_UNAVAILABLE",
           exitCode: 3,
-          details: error instanceof Error ? error.message : String(error),
+          details: redactBearer(error instanceof Error ? error.message : String(error)),
         });
       }
 
       if (!response.ok) {
         const payload = await readResponse(response);
         const apiError = extractApiError(payload, response.status);
-        throw new TaskctlError(apiError.message, {
+        throw new TaskctlError(redactBearer(apiError.message), {
           code: apiError.code,
           exitCode: response.status === 409 ? 5 : 4,
-          details: apiError.details,
+          details: redactBearer(apiError.details),
         });
       }
 
@@ -408,34 +512,40 @@ function createApiClient(overrides, { baseUrl: explicitBaseUrl } = {}) {
         size: Number(response.headers.get("content-length")) || bytes.byteLength,
       };
     },
-    async upload(pathname, { body, contentType, filename }) {
+    async upload(pathname, { body, contentType, filename, idempotencyKey }) {
       let response;
       try {
-        response = await fetchImplementation(resolveApiUrl(baseUrl, pathname), {
+        const url = resolveApiUrl(baseUrl, pathname);
+        const security = requestSecurity(url);
+        response = await fetchImplementation(url, {
           method: "POST",
           headers: {
             accept: "application/json",
             "content-type": contentType,
             "x-taskboard-client": "taskctl",
             "x-taskboard-filename": encodeURIComponent(filename),
+            ...(protocolVersion === null ? {} : { "x-taskboard-protocol": String(protocolVersion) }),
+            ...security.headers,
+            ...(idempotencyKey === undefined ? {} : { "idempotency-key": idempotencyKey }),
           },
+          redirect: security.redirect,
           body,
         });
       } catch (error) {
         throw new TaskctlError(`Cannot reach taskboard service at ${baseUrl}`, {
           code: "SERVICE_UNAVAILABLE",
           exitCode: 3,
-          details: error instanceof Error ? error.message : String(error),
+          details: redactBearer(error instanceof Error ? error.message : String(error)),
         });
       }
 
       const payload = await readResponse(response);
       if (!response.ok) {
         const apiError = extractApiError(payload, response.status);
-        throw new TaskctlError(apiError.message, {
+        throw new TaskctlError(redactBearer(apiError.message), {
           code: apiError.code,
           exitCode: response.status === 409 ? 5 : 4,
-          details: apiError.details,
+          details: redactBearer(apiError.details),
         });
       }
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -449,9 +559,9 @@ function createApiClient(overrides, { baseUrl: explicitBaseUrl } = {}) {
   };
 }
 
-async function downloadAttachment(api, attachmentId, options, overrides) {
+async function downloadAttachment(api, attachmentId, options, overrides, legacyCompat) {
   const output = resolveInputPath(requiredOption(options, "output"), overrides);
-  const downloaded = await api.download(attachmentContentPath(attachmentId));
+  const downloaded = await api.download(attachmentContentPath(attachmentId, legacyCompat));
   const write = overrides.writeFile ?? writeFile;
   try {
     await write(output, downloaded.bytes);
@@ -470,7 +580,7 @@ async function downloadAttachment(api, attachmentId, options, overrides) {
   };
 }
 
-async function uploadAttachment(api, options, overrides) {
+async function uploadAttachment(api, options, overrides, legacyCompat) {
   const taskId = options.task;
   const commentId = options.comment;
   if (Boolean(taskId) === Boolean(commentId)) {
@@ -504,13 +614,18 @@ async function uploadAttachment(api, options, overrides) {
 
   const body = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const pathname = taskId
-    ? `${taskPath(taskId)}/attachments`
-    : `${commentPath(commentId)}/attachments`;
+    ? `${taskPath(taskId, legacyCompat)}/attachments`
+    : `${commentPath(commentId, legacyCompat)}/attachments`;
   const payload = await api.upload(pathname, {
     body,
     contentType,
     filename,
+    ...(legacyCompat ? {} : {
+      idempotencyKey: createIdempotencyKey(options["idempotency-key"], overrides),
+    }),
   });
+
+  if (!legacyCompat) return payload;
 
   return {
     attachment: payload.attachment ?? null,
@@ -619,7 +734,7 @@ async function readSecretFromInput(input, output) {
   });
 }
 
-async function listIssues(api, options) {
+async function listIssues(api, options, legacyCompat) {
   if (options.status !== undefined) {
     assertStatus(options.status);
   }
@@ -631,40 +746,40 @@ async function listIssues(api, options) {
   if (options.status !== undefined) search.set("status", options.status);
   if (options.archived !== undefined) search.set("archived", options.archived);
   const query = search.size > 0 ? `?${search}` : "";
-  return api.request("GET", `/api/tasks${query}`);
+  return api.request("GET", `${legacyCompat ? "/api" : "/v1"}/tasks${query}`);
 }
 
-async function createIssue(api, options, overrides) {
+async function createIssue(api, options, overrides, legacyCompat) {
   const status = options.status ?? "backlog";
   const priority = options.priority ?? "none";
   assertStatus(status);
   assertPriority(priority);
 
-  const developmentContext = developmentContextFromOptions(options, overrides);
-  const recurrence = recurrenceFromOptions(options);
-  const threadId = resolveThreadId(options, overrides);
-  return api.request("POST", "/api/tasks", {
+  const recurrence = recurrenceFromOptions(options, legacyCompat);
+  const developmentContext = legacyCompat ? developmentContextFromOptions(options, overrides) : undefined;
+  return api.request("POST", legacyCompat ? "/api/tasks" : "/v1/tasks", {
     projectId: requiredOption(options, "project"),
     title: requiredOption(options, "title"),
     description: await resolveDescription(options, overrides),
     status,
     priority,
     labels: parseLabels(options.labels),
-    threadId,
+    ...(legacyCompat ? { threadId: resolveThreadId(options, overrides) } : {}),
     ...optionalField("developmentContext", developmentContext),
     ...optionalField("startDate", options["start-date"]),
     ...optionalField("dueDate", options["due-date"]),
     ...optionalField("recurrence", recurrence),
+  }, legacyCompat ? {} : {
+    idempotencyKey: createIdempotencyKey(options["idempotency-key"], overrides),
   });
 }
 
-async function updateIssue(api, taskId, options, overrides) {
+async function updateIssue(api, taskId, options, overrides, legacyCompat) {
   if (options.status !== undefined) assertStatus(options.status);
   if (options.priority !== undefined) assertPriority(options.priority);
 
-  const developmentContext = developmentContextFromOptions(options, overrides);
-  const recurrence = recurrenceFromOptions(options);
-  const threadId = resolveThreadId(options, overrides);
+  const developmentContext = legacyCompat ? developmentContextFromOptions(options, overrides) : undefined;
+  const recurrence = recurrenceFromOptions(options, legacyCompat);
   const patch = {
     ...optionalField("projectId", options.project),
     ...optionalField("title", options.title),
@@ -683,21 +798,20 @@ async function updateIssue(api, taskId, options, overrides) {
   if (Object.keys(patch).length === 0) {
     throw usageError("issue update requires at least one field to update");
   }
-  patch.threadId = threadId;
-  patch.version = await resolveVersion(api, taskId, options["if-version"]);
-  return api.request("PATCH", taskPath(taskId), patch);
+  if (legacyCompat) patch.threadId = resolveThreadId(options, overrides);
+  patch.version = await resolveVersion(api, taskId, options["if-version"], legacyCompat);
+  return api.request("PATCH", taskPath(taskId, legacyCompat), patch);
 }
 
-async function moveIssue(api, taskId, options, overrides) {
+async function moveIssue(api, taskId, options, overrides, legacyCompat) {
   const status = requiredOption(options, "status");
   assertStatus(status);
-  const threadId = resolveThreadId(options, overrides);
-  const threadBinding = threadBindingFromOptions(options);
-  return api.request("POST", `${taskPath(taskId)}/move`, {
+  const threadBinding = legacyCompat ? threadBindingFromOptions(options) : undefined;
+  return api.request("POST", `${taskPath(taskId, legacyCompat)}/move`, {
     status,
-    threadId,
+    ...(legacyCompat ? { threadId: resolveThreadId(options, overrides) } : {}),
     ...optionalField("threadBinding", threadBinding),
-    version: await resolveVersion(api, taskId, options["if-version"]),
+    version: await resolveVersion(api, taskId, options["if-version"], legacyCompat),
   });
 }
 
@@ -749,15 +863,14 @@ function threadBindingFromOptions(options) {
   return { threadId, codexProjectId, codexProjectKind, codexHostId, workspacePath };
 }
 
-async function archiveIssue(api, taskId, options, overrides, action) {
-  const threadId = resolveThreadId(options, overrides);
-  return api.request("POST", `${taskPath(taskId)}/${action}`, {
-    threadId,
-    version: await resolveVersion(api, taskId, options["if-version"]),
+async function archiveIssue(api, taskId, options, overrides, action, legacyCompat) {
+  return api.request("POST", `${taskPath(taskId, legacyCompat)}/${action}`, {
+    ...(legacyCompat ? { threadId: resolveThreadId(options, overrides) } : {}),
+    version: await resolveVersion(api, taskId, options["if-version"], legacyCompat),
   });
 }
 
-async function mutateIssueRelation(api, action, taskId, options, overrides) {
+async function mutateIssueRelation(api, action, taskId, options, overrides, legacyCompat) {
   if (action !== "add" && action !== "remove") {
     throw usageError("issue relation action must be add or remove");
   }
@@ -766,12 +879,11 @@ async function mutateIssueRelation(api, action, taskId, options, overrides) {
     throw usageError("--type must be parent, blocks, blocked_by, or related");
   }
   const relatedTaskId = requiredOption(options, "issue");
-  const threadId = resolveThreadId(options, overrides);
-  const version = await resolveVersion(api, taskId, options["if-version"]);
+  const version = await resolveVersion(api, taskId, options["if-version"], legacyCompat);
   return api.request(
     action === "add" ? "POST" : "DELETE",
-    `${taskPath(taskId)}/relations/${type}/${encodeURIComponent(relatedTaskId)}`,
-    { threadId, version },
+    `${taskPath(taskId, legacyCompat)}/relations/${type}/${encodeURIComponent(relatedTaskId)}`,
+    { ...(legacyCompat ? { threadId: resolveThreadId(options, overrides) } : {}), version },
   );
 }
 
@@ -799,7 +911,7 @@ function resolveInputPath(value, overrides) {
   return path.resolve(overrides.cwd ?? process.cwd(), value);
 }
 
-async function resolveVersion(api, taskId, rawVersion) {
+async function resolveVersion(api, taskId, rawVersion, legacyCompat) {
   if (rawVersion !== undefined) {
     const version = Number(rawVersion);
     if (!Number.isSafeInteger(version) || version < 1) {
@@ -808,8 +920,8 @@ async function resolveVersion(api, taskId, rawVersion) {
     return version;
   }
 
-  const response = await api.request("GET", taskPath(taskId));
-  const version = response.task?.version;
+  const response = await api.request("GET", taskPath(taskId, legacyCompat));
+  const version = legacyCompat ? response.task?.version : response.version;
   if (!Number.isSafeInteger(version) || version < 1) {
     throw new TaskctlError("Taskboard service returned a task without a valid version", {
       code: "INVALID_RESPONSE",
@@ -865,7 +977,7 @@ function developmentContextFromOptions(options, overrides) {
   return undefined;
 }
 
-function recurrenceFromOptions(options) {
+function recurrenceFromOptions(options, legacyCompat) {
   const rawInterval = options["recurrence-interval"];
   const unit = options["recurrence-unit"];
   if (rawInterval === undefined && unit === undefined) return undefined;
@@ -876,8 +988,11 @@ function recurrenceFromOptions(options) {
   if (!Number.isSafeInteger(interval) || interval < 1 || interval > 365) {
     throw usageError("--recurrence-interval must be an integer from 1 to 365");
   }
-  if (!["day", "week", "month", "year"].includes(unit)) {
-    throw usageError("--recurrence-unit must be day, week, month, or year");
+  const supportedUnits = legacyCompat ? ["day", "week", "month", "year"] : ["day", "week", "month"];
+  if (!supportedUnits.includes(unit)) {
+    throw usageError(
+      `--recurrence-unit must be ${legacyCompat ? "day, week, month, or year" : "day, week, or month"}`,
+    );
   }
   return { interval, unit };
 }
@@ -915,6 +1030,33 @@ function validateOptions(options, allowedOptions) {
   }
 }
 
+function usesLegacyCompatibility(command, options, env) {
+  if (options["runtime-file"] !== undefined) return true;
+  if (env.CODEX_TASKBOARD_URL !== undefined || env.CODEX_TASKBOARD_COMPANION_URL !== undefined) {
+    return true;
+  }
+  if (LEGACY_COMPAT_COMMANDS.includes(command)) return true;
+  return (LEGACY_COMPAT_OPTIONS.get(command) ?? []).some(
+    (name) => options[name] !== undefined,
+  );
+}
+
+function createIdempotencyKey(explicitKey, overrides) {
+  const generated = typeof overrides.idempotencyKey === "function"
+    ? overrides.idempotencyKey()
+    : overrides.idempotencyKey;
+  const key = explicitKey ?? generated ?? randomUUID();
+  if (
+    typeof key !== "string"
+    || !/^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,126}[A-Za-z0-9])?$/.test(key)
+  ) {
+    throw usageError(
+      "--idempotency-key must contain 1 to 128 letters, numbers, dots, colons, underscores, or hyphens",
+    );
+  }
+  return key;
+}
+
 function expectOperandCount(parsed, expected) {
   if (parsed.operands.length !== expected) {
     throw usageError(
@@ -939,19 +1081,19 @@ function assertPriority(priority) {
   }
 }
 
-function taskPath(taskId) {
+function taskPath(taskId, legacyCompat = false) {
   if (!taskId) throw usageError("Missing issue id");
-  return `/api/tasks/${encodeURIComponent(taskId)}`;
+  return `${legacyCompat ? "/api" : "/v1"}/tasks/${encodeURIComponent(taskId)}`;
 }
 
-function commentPath(commentId) {
+function commentPath(commentId, legacyCompat = false) {
   if (!commentId) throw usageError("Missing comment id");
-  return `/api/comments/${encodeURIComponent(commentId)}`;
+  return `${legacyCompat ? "/api" : "/v1"}/comments/${encodeURIComponent(commentId)}`;
 }
 
-function attachmentContentPath(attachmentId) {
+function attachmentContentPath(attachmentId, legacyCompat = false) {
   if (!attachmentId) throw usageError("Missing attachment id");
-  return `/api/attachments/${encodeURIComponent(attachmentId)}/content`;
+  return `${legacyCompat ? "/api" : "/v1"}/attachments/${encodeURIComponent(attachmentId)}/content`;
 }
 
 function explicitVersion(rawVersion) {
@@ -983,20 +1125,16 @@ function resolveApiUrl(baseUrl, pathname) {
   return new URL(pathname.replace(/^\//, ""), `${baseUrl}/`);
 }
 
-async function resolveTaskboardBaseUrl(env, overrides) {
-  if (env.CODEX_TASKBOARD_URL !== undefined) return env.CODEX_TASKBOARD_URL;
-  const configuredDescriptorPath = env.CODEX_TASKBOARD_RUNTIME_FILE;
-  const descriptorPath = configuredDescriptorPath ?? sourceRuntimeFile;
+async function readLegacyRuntimeFile(descriptorPath, overrides, {
+  optional = false,
+  useOverride = true,
+} = {}) {
   let descriptor;
   try {
-    const read = configuredDescriptorPath === undefined
-      ? readFile
-      : (overrides.readFile ?? readFile);
+    const read = useOverride ? (overrides.readFile ?? readFile) : readFile;
     descriptor = JSON.parse(await read(descriptorPath, "utf8"));
   } catch (error) {
-    if (configuredDescriptorPath === undefined && error?.code === "ENOENT") {
-      return DEFAULT_API_URL;
-    }
+    if (optional && error?.code === "ENOENT") return null;
     throw new TaskctlError("Cannot read the active Taskboard launcher endpoint", {
       code: "SERVICE_UNAVAILABLE",
       exitCode: 3,
@@ -1009,13 +1147,72 @@ async function resolveTaskboardBaseUrl(env, overrides) {
       exitCode: 4,
     });
   }
-  return descriptor.url;
+  return { baseUrl: descriptor.url, bearerToken: null, bearerOrigin: null, source: "legacy-runtime-file" };
 }
 
-async function resolveCompanionUrl(env, overrides) {
+export async function resolveTaskboardConnection(env, overrides = {}, {
+  legacyRuntimeFile,
+  requireDescriptor = false,
+} = {}) {
+  if (legacyRuntimeFile !== undefined) {
+    return readLegacyRuntimeFile(path.resolve(legacyRuntimeFile), overrides);
+  }
+
+  const platform = overrides.platform ?? process.platform;
+  const homeDirectory = overrides.homeDirectory;
+  const descriptorPath = defaultRuntimeDescriptorPath({ env, platform, homeDirectory });
+  const readDescriptor = overrides.readRuntimeDescriptor ?? readRuntimeDescriptor;
+  try {
+    const descriptor = await readDescriptor(descriptorPath, { platform });
+    return {
+      baseUrl: descriptor.origin,
+      bearerToken: descriptor.token,
+      bearerOrigin: descriptor.origin,
+      source: "runtime-descriptor-v2",
+    };
+  } catch (error) {
+    const explicitDescriptor = env.CODEX_TASKBOARD_DESCRIPTOR_PATH !== undefined;
+    if (requireDescriptor || explicitDescriptor || error?.code !== "DESCRIPTOR_NOT_FOUND") {
+      throw new TaskctlError("Cannot read the owner-only Taskboard runtime descriptor", {
+        code: error?.code ?? "SERVICE_UNAVAILABLE",
+        exitCode: 3,
+        details: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  if (!requireDescriptor && env.CODEX_TASKBOARD_URL !== undefined) {
+    return {
+      baseUrl: env.CODEX_TASKBOARD_URL,
+      bearerToken: null,
+      bearerOrigin: null,
+      source: "explicit-legacy-url",
+    };
+  }
+
+  const legacy = await readLegacyRuntimeFile(sourceRuntimeFile, overrides, {
+    optional: true,
+    useOverride: false,
+  });
+  return legacy ?? { baseUrl: DEFAULT_API_URL, bearerToken: null, bearerOrigin: null, source: "default-url" };
+}
+
+function authorizationForBase(connection, baseUrl) {
+  if (!connection.bearerToken || !connection.bearerOrigin) return {};
+  let target;
+  try {
+    target = new URL(normalizeBaseUrl(baseUrl));
+  } catch {
+    return {};
+  }
+  if (target.origin !== connection.bearerOrigin) return {};
+  return { bearerToken: connection.bearerToken, bearerOrigin: connection.bearerOrigin };
+}
+
+async function resolveCompanionUrl(env, fallbackBaseUrl) {
   const rawUrl = env.CODEX_TASKBOARD_COMPANION_URL !== undefined
     ? env.CODEX_TASKBOARD_COMPANION_URL
-    : await resolveTaskboardBaseUrl(env, overrides);
+    : fallbackBaseUrl;
   let url;
   try {
     url = new URL(rawUrl);

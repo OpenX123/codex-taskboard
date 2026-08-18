@@ -2,8 +2,8 @@ export const TASK_STATUSES = [
   "backlog",
   "todo",
   "in_progress",
-  "in_review",
   "blocked",
+  "in_review",
   "done",
   "canceled",
 ];

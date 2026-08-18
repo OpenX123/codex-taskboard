@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -21,14 +21,19 @@ function waitForExit(child, timeoutMs) {
   ]);
 }
 
-function runTaskctl(wrapperPath, homeDirectory, args) {
+function packagedTaskctlEnvironment(dataDirectory, descriptorPath) {
+  return {
+    ...process.env,
+    PATH: "/usr/bin:/bin",
+    CODEX_TASKBOARD_DATA_DIR: dataDirectory,
+    CODEX_TASKBOARD_DESCRIPTOR_PATH: descriptorPath,
+  };
+}
+
+function runTaskctl(wrapperPath, dataDirectory, descriptorPath, args) {
   const result = spawnSync(wrapperPath, args, {
     encoding: "utf8",
-    env: {
-      HOME: homeDirectory,
-      PATH: "/usr/bin:/bin",
-      CODEX_THREAD_ID: "00000000-0000-4000-8000-000000000001",
-    },
+    env: packagedTaskctlEnvironment(dataDirectory, descriptorPath),
   });
   if (result.status !== 0) {
     throw new Error(result.stderr.trim() || result.stdout.trim() || "Packaged taskctl failed");
@@ -36,15 +41,9 @@ function runTaskctl(wrapperPath, homeDirectory, args) {
   return JSON.parse(result.stdout);
 }
 
-const temporaryHome = await mkdtemp(path.join(os.tmpdir(), "codex-taskboard-taskctl."));
-const dataDirectory = path.join(
-  temporaryHome,
-  "Library",
-  "Application Support",
-  "Codex Taskboard",
-);
-await mkdir(dataDirectory, { recursive: true });
-const runtimeFile = path.join(dataDirectory, "launcher-runtime.json");
+const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "codex-taskboard-taskctl."));
+const dataDirectory = path.join(temporaryRoot, "data");
+const descriptorPath = path.join(dataDirectory, "runtime-descriptor.json");
 const nodePath = path.join(appPath, "Contents", "MacOS", "node");
 const appRoot = path.join(appPath, "Contents", "Resources", "app");
 const wrapperPath = path.join(appPath, "Contents", "Resources", "bin", "taskctl");
@@ -59,19 +58,18 @@ if (!address || typeof address === "string" || !Number.isInteger(inheritedFd)) {
   throw new Error("Could not reserve the packaged Taskboard listener");
 }
 
-const instanceToken = randomUUID();
-const instanceSecret = randomBytes(32).toString("hex");
+const ownerToken = randomBytes(32).toString("hex");
 const server = spawn(nodePath, [path.join(appRoot, "server", "index.mjs")], {
   cwd: appRoot,
   env: {
     ...process.env,
     CODEX_TASKBOARD_DATA_DIR: dataDirectory,
+    CODEX_TASKBOARD_DESCRIPTOR_PATH: descriptorPath,
     CODEX_TASKBOARD_HOST: "127.0.0.1",
     CODEX_TASKBOARD_PORT: String(address.port),
     CODEX_TASKBOARD_LISTEN_FD: "5",
-    CODEX_TASKBOARD_INSTANCE_TOKEN: instanceToken,
-    CODEX_TASKBOARD_INSTANCE_SECRET: instanceSecret,
-    CODEX_TASKBOARD_VERSION: "preflight",
+    CODEX_TASKBOARD_TOKEN: ownerToken,
+    CODEX_TASKBOARD_VERSION: "2.0.0-beta.1-preflight",
   },
   stdio: ["ignore", "pipe", "pipe", "ignore", "ignore", inheritedFd],
 });
@@ -98,56 +96,78 @@ try {
     });
   });
 
-  await writeFile(
-    runtimeFile,
-    `${JSON.stringify({
-      version: 1,
-      pid: server.pid,
-      url: `http://127.0.0.1:${address.port}/${instanceToken}`,
-    })}\n`,
-    { mode: 0o600 },
-  );
-  if ((await stat(runtimeFile)).mode % 0o1000 !== 0o600) {
+  const descriptorMode = (await stat(descriptorPath)).mode & 0o777;
+  if (descriptorMode !== 0o600) {
     throw new Error("Packaged Taskboard runtime descriptor must use mode 0600");
   }
+  const descriptor = JSON.parse(await readFile(descriptorPath, "utf8"));
+  if (
+    descriptor.schemaVersion !== 2
+    || descriptor.pid !== server.pid
+    || descriptor.origin !== `http://127.0.0.1:${address.port}`
+    || descriptor.token !== ownerToken
+    || descriptor.protocolMin !== 1
+    || descriptor.protocolMax !== 1
+  ) {
+    throw new Error("Packaged server did not write the strict schemaVersion 2 descriptor");
+  }
 
-  const projects = runTaskctl(wrapperPath, temporaryHome, ["project", "list", "--json"]);
-  const projectId = projects.projects?.[0]?.id;
+  const projects = runTaskctl(wrapperPath, dataDirectory, descriptorPath, [
+    "project", "list", "--json",
+  ]);
+  const projectId = projects[0]?.id;
   if (!projectId) throw new Error("Packaged taskctl did not list the local project");
-  const cloudStatus = runTaskctl(wrapperPath, temporaryHome, ["cloud", "status", "--json"]);
-  if (cloudStatus.mode !== "local") throw new Error("Packaged cloud status used the wrong endpoint");
-  const mapping = runTaskctl(wrapperPath, temporaryHome, [
+  const cloudStatus = spawnSync(wrapperPath, [
+    "cloud", "status", "--json",
+  ], {
+    encoding: "utf8",
+    env: packagedTaskctlEnvironment(dataDirectory, descriptorPath),
+  });
+  if (cloudStatus.status === 0) throw new Error("Packaged cloud status must fail closed in beta");
+  const cloudError = JSON.parse(cloudStatus.stderr);
+  if (cloudError?.error?.code !== "CLOUD_NOT_AVAILABLE_IN_BETA") {
+    throw new Error("Packaged cloud status did not return the beta fail-closed error");
+  }
+  const mapping = spawnSync(wrapperPath, [
     "project", "map", projectId,
     "--workspace-path", appRoot,
     "--json",
-  ]);
-  if (mapping.projectId !== projectId || mapping.workspacePath !== appRoot) {
-    throw new Error("Packaged project map used the wrong endpoint");
+  ], {
+    encoding: "utf8",
+    env: packagedTaskctlEnvironment(dataDirectory, descriptorPath),
+  });
+  if (mapping.status === 0) {
+    throw new Error("Packaged formal companion must reject legacy project mappings in beta");
   }
-  const created = runTaskctl(wrapperPath, temporaryHome, [
+  const mappingError = JSON.parse(mapping.stderr);
+  if (mappingError?.error?.code !== "CLOUD_NOT_AVAILABLE_IN_BETA") {
+    throw new Error("Packaged project map did not return the beta fail-closed error");
+  }
+  const created = runTaskctl(wrapperPath, dataDirectory, descriptorPath, [
     "issue", "create",
     "--project", projectId,
     "--title", "Packaged taskctl preflight",
     "--status", "todo",
-    "--thread-id", "00000000-0000-4000-8000-000000000001",
+    "--idempotency-key", "packaged-preflight-task",
     "--json",
-  ]).task;
-  const fetched = runTaskctl(wrapperPath, temporaryHome, ["issue", "get", created.id, "--json"]).task;
+  ]);
+  const fetched = runTaskctl(wrapperPath, dataDirectory, descriptorPath, [
+    "issue", "get", created.id, "--json",
+  ]);
   if (fetched.title !== "Packaged taskctl preflight") throw new Error("Packaged issue get failed");
-  const updated = runTaskctl(wrapperPath, temporaryHome, [
+  const updated = runTaskctl(wrapperPath, dataDirectory, descriptorPath, [
     "issue", "update", created.id,
     "--title", "Packaged taskctl verified",
     "--if-version", String(fetched.version),
-    "--thread-id", "00000000-0000-4000-8000-000000000001",
     "--json",
-  ]).task;
+  ]);
   if (updated.title !== "Packaged taskctl verified") throw new Error("Packaged issue update failed");
-  const comment = runTaskctl(wrapperPath, temporaryHome, [
+  const comment = runTaskctl(wrapperPath, dataDirectory, descriptorPath, [
     "comment", "add", created.id,
     "--body", "packaged endpoint verified",
-    "--thread-id", "00000000-0000-4000-8000-000000000001",
+    "--idempotency-key", "packaged-preflight-comment",
     "--json",
-  ]).comment;
+  ]);
   if (comment.body !== "packaged endpoint verified") throw new Error("Packaged comment add failed");
 
   server.kill("SIGTERM");
@@ -167,7 +187,7 @@ try {
     await waitForExit(server, 2_000).catch(() => {});
   }
   await new Promise((resolve) => reservation.close(resolve));
-  await rm(temporaryHome, { recursive: true, force: true });
+  await rm(temporaryRoot, { recursive: true, force: true });
 }
 
-console.log("Verified packaged taskctl discovery and launcher-owned listener");
+console.log("Verified packaged taskctl schema v2 discovery, Bearer auth, and inherited listener");

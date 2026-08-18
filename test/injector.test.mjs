@@ -203,14 +203,11 @@ test("automation list rebuilds a stored policy on the incoming project identity"
   assert.match(source, /policy: storedAutomationPolicy\(current\.request\)/);
 });
 
-test("the package injection command remains resident for tab-triggered recovery", () => {
-  assert.match(packageJson.scripts["codex:inject"], /--watch/);
-  assert.match(packageJson.scripts["codex:daemon"], /--daemon --open/);
-  assert.match(source, /function startResidentInjector/);
-  assert.match(source, /const defaultCodexDebuggingPort = 9229/);
-  assert.match(source, /port: defaultCodexDebuggingPort/);
-  assert.match(source, /--startup-token/);
-  assert.match(source, /__codexTaskboardHostStartupTokenV1/);
+test("production package scripts do not expose the legacy injection runtime", () => {
+  assert.equal(packageJson.scripts["codex:inject"], undefined);
+  assert.equal(packageJson.scripts["codex:daemon"], undefined);
+  assert.equal(packageJson.scripts["codex:refresh"], undefined);
+  assert.doesNotMatch(JSON.stringify(packageJson.files ?? []), /injector|supervisor/);
 });
 
 test("attach reconciles the renderer against a hashed current injection source", () => {
@@ -229,15 +226,9 @@ test("the injector ignores auxiliary Codex windows", () => {
   assert.match(source, /!target\.url\?\.includes\("initialRoute=%2Fglobal-dictation"\)/);
 });
 
-test("a completed web build refreshes an already-open Codex iframe", () => {
-  assert.match(packageJson.scripts.build, /--refresh-if-running/);
-  assert.match(packageJson.scripts["codex:refresh"], /--refresh/);
-  assert.match(source, /async function refreshTaskboardFrames/);
-  assert.match(source, /function codexDebuggingPorts/);
-  assert.match(source, /--remote-debugging-port=/);
-  assert.match(source, /taskboard\.reloadFrame\(\)/);
-  assert.match(source, /__codex_taskboard_refresh/);
-  assert.match(source, /await restartResidentInjectorForRefresh\(port\)/);
+test("the production web build has no Codex renderer refresh side effect", () => {
+  assert.equal(packageJson.scripts.build, "vite build --config web/vite.config.ts");
+  assert.doesNotMatch(packageJson.scripts.build, /inject|refresh|CDP|remote-debugging/);
 });
 
 test("the injected iframe follows the configured local service port", () => {

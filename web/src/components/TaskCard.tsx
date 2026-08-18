@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { attachmentContentUrl, resolvePersistedAttachmentUrl } from "../api";
+import { attachmentContentUrl } from "../api";
 import {
   TASK_PRIORITIES,
   type ActorIdentity,
   type AssigneeTarget,
+  type Execution,
   type Task,
   type TaskDraft,
   type TaskPriority,
@@ -23,11 +24,13 @@ import { TaskConversationMenu } from "./TaskConversationMenu";
 import { TaskboardIcon } from "./TaskboardIcon";
 import completeIcon from "../assets/figma-taskboard/card-complete.svg";
 import processingAnimation from "../assets/figma-taskboard/loading-16.svg";
+import { AuthenticatedImage } from "./AuthenticatedImage";
 
 interface TaskCardProps {
   task: Task;
   variant?: "main" | "sidebar";
   presentation: TaskCardPresentation;
+  runtime?: Execution;
   now: number;
   isDragging: boolean;
   dragShift: number;
@@ -74,7 +77,7 @@ function firstTaskImage(task: Task) {
   const source = markdownImage?.[1]
     ?? markdownImage?.[2]
     ?? (task.previewImage ? attachmentContentUrl(task.previewImage) : null);
-  return source ? resolvePersistedAttachmentUrl(source) : null;
+  return source;
 }
 
 function TaskCardMedia({ src }: { src: string }) {
@@ -112,7 +115,7 @@ function TaskCardMedia({ src }: { src: string }) {
       className={`task-card-media${clamped ? " is-clamped" : ""}`}
       style={presentation ? { width: presentation.width } : undefined}
     >
-      <img
+      <AuthenticatedImage
         src={src}
         alt=""
         loading="lazy"
@@ -345,6 +348,7 @@ export function TaskCard({
   task,
   variant = "main",
   presentation,
+  runtime,
   now,
   isDragging,
   dragShift,
@@ -396,7 +400,7 @@ export function TaskCard({
 
   return (
     <article
-      className={`task-card task-card-${variant} status-${task.status}${processingCard ? " is-processing-card" : ""}${processingCard && presentation.processing.running ? " is-running-card" : ""}${image ? " has-media" : ""}${presentation.unread ? " is-unread" : ""}${isDragging ? " is-dragging" : ""}${dragShift ? " is-drag-shifted" : ""}${isMoving ? " is-moving" : ""}${isSettling ? " is-settling" : ""}${isContextMenuOpen ? " is-context-open" : ""}${propertyMenu ? " is-property-menu-open" : ""}`}
+      className={`task-card task-card-${variant} status-${task.status}${runtime ? ` runtime-${runtime.status}` : ""}${processingCard ? " is-processing-card" : ""}${processingCard && presentation.processing.running ? " is-running-card" : ""}${image ? " has-media" : ""}${presentation.unread ? " is-unread" : ""}${isDragging ? " is-dragging" : ""}${dragShift ? " is-drag-shifted" : ""}${isMoving ? " is-moving" : ""}${isSettling ? " is-settling" : ""}${isContextMenuOpen ? " is-context-open" : ""}${propertyMenu ? " is-property-menu-open" : ""}`}
       style={dragShift ? { transform: `translate3d(0, ${dragShift}px, 0)` } : undefined}
       draggable={!isMoving}
       aria-labelledby={`task-${task.id}-title`}
@@ -426,6 +430,21 @@ export function TaskCard({
         <span className="card-reference">
           <span className="task-identifier">ID: {displayIdentifier}</span>
         </span>
+        {runtime && (
+          <span className="runtime-badge task-runtime-badge" title={text("Agent 运行状态", "Agent runtime status")}>
+            <i aria-hidden="true" />
+            {{
+              queued: text("排队中", "Queued"),
+              running: runtime.detail.needsUser === true
+                ? text("需要你", "Needs you")
+                : text("执行中", "Running"),
+              succeeded: text("已成功", "Succeeded"),
+              failed: text("失败", "Failed"),
+              interrupted: text("已中断", "Interrupted"),
+              unknown: text("未知", "Unknown"),
+            }[runtime.status]}
+          </span>
+        )}
         {presentation.unread && <span className="task-unread-dot" aria-label={text("有未读更新", "Unread updates")} />}
         {task.status === "in_review" && onComplete && (
           <button

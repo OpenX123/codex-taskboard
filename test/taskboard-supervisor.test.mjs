@@ -21,6 +21,12 @@ class ManagedChild extends EventEmitter {
   }
 
   unref() {}
+
+  finish(code = 0, signal = null) {
+    this.exitCode = code;
+    this.signalCode = signal;
+    this.emit("exit", code, signal);
+  }
 }
 
 test("an unhealthy live child exits before its replacement starts", async () => {
@@ -52,4 +58,38 @@ test("an unhealthy live child exits before its replacement starts", async () => 
     ["health", 10_000],
   ]);
   await supervisor.stop();
+});
+
+test("an unexpected clean exit is still reported to supervision", async () => {
+  const unexpected = [];
+  let child;
+  const supervisor = createTaskboardSupervisor({
+    detached: false,
+    isReachable: async () => false,
+    waitUntilReachable: async () => {},
+    start: () => {
+      child = new ManagedChild("clean-exit", []);
+      return child;
+    },
+    onUnexpectedExit: (code, signal) => unexpected.push([code, signal]),
+  });
+
+  await supervisor.ensure();
+  child.finish(0);
+  assert.deepEqual(unexpected, [[0, null]]);
+});
+
+test("an intentional stop never reports an unexpected exit", async () => {
+  const unexpected = [];
+  const supervisor = createTaskboardSupervisor({
+    detached: false,
+    isReachable: async () => false,
+    waitUntilReachable: async () => {},
+    start: () => new ManagedChild("stopped", []),
+    onUnexpectedExit: (code, signal) => unexpected.push([code, signal]),
+  });
+
+  await supervisor.ensure();
+  await supervisor.stop();
+  assert.deepEqual(unexpected, []);
 });

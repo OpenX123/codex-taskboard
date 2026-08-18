@@ -1,10 +1,13 @@
 import type { TaskStatus } from "./types";
 
 export const MAIN_STATUSES = [
+  "backlog",
   "todo",
   "in_progress",
   "blocked",
   "in_review",
+  "done",
+  "canceled",
 ] as const satisfies readonly TaskStatus[];
 
 export const SECONDARY_STATUSES = [

@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
+import { verifyPackagedHelperContract } from "./macos-helper-contract.mjs";
+
 const scriptPath = fileURLToPath(import.meta.url);
 const projectRoot = path.resolve(path.dirname(scriptPath), "..");
 const appPath = process.argv[2] ? path.resolve(process.argv[2]) : null;
@@ -20,6 +22,8 @@ if (!identity) throw new Error("APPLE_SIGNING_IDENTITY is required");
 const nodePath = path.join(appPath, "Contents", "MacOS", "node");
 const launcherPath = path.join(appPath, "Contents", "MacOS", "codex-taskboard-launcher");
 const entitlementsPath = path.join(projectRoot, "src-tauri", "Entitlements.plist");
+
+const helperPaths = verifyPackagedHelperContract(appPath);
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -60,17 +64,19 @@ for (const entitlement of [
 }
 
 run("/usr/bin/xattr", ["-crs", appPath]);
-run("/usr/bin/codesign", [
-  "--force",
-  "--timestamp",
-  "--options",
-  "runtime",
-  "--entitlements",
-  entitlementsPath,
-  "--sign",
-  identity,
-  launcherPath,
-]);
+for (const targetPath of [...helperPaths, launcherPath]) {
+  run("/usr/bin/codesign", [
+    "--force",
+    "--timestamp",
+    "--options",
+    "runtime",
+    "--entitlements",
+    entitlementsPath,
+    "--sign",
+    identity,
+    targetPath,
+  ]);
+}
 run("/usr/bin/codesign", [
   "--force",
   "--timestamp",
@@ -95,6 +101,17 @@ for (const targetPath of [launcherPath, appPath]) {
     throw new Error(`Signed target does not use Apple Team ${releasePolicy.appleTeamId}`);
   }
 }
+for (const helperPath of helperPaths) {
+  run("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", helperPath]);
+  const details = signingDetails(helperPath);
+  if (!details.includes(`TeamIdentifier=${releasePolicy.appleTeamId}`)) {
+    throw new Error(`${path.basename(helperPath)} does not use Apple Team ${releasePolicy.appleTeamId}`);
+  }
+  if (!/flags=.*runtime/.test(details)) {
+    throw new Error(`${path.basename(helperPath)} is missing the hardened runtime flag`);
+  }
+}
+verifyPackagedHelperContract(appPath);
 const signedNodeEntitlements = entitlements(nodePath);
 for (const entitlement of [
   "com.apple.security.cs.allow-jit",

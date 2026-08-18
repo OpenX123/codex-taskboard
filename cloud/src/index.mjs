@@ -1485,8 +1485,8 @@ async function listTasks(env, filters) {
           WHEN 'backlog' THEN 1
           WHEN 'todo' THEN 2
           WHEN 'in_progress' THEN 3
-          WHEN 'in_review' THEN 4
-          WHEN 'blocked' THEN 5
+          WHEN 'blocked' THEN 4
+          WHEN 'in_review' THEN 5
           WHEN 'done' THEN 6
           WHEN 'canceled' THEN 7
         END,

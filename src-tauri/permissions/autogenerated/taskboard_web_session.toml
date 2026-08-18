@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-taskboard-web-session"
+description = "Enables the taskboard_web_session command without any pre-configured scope."
+commands.allow = ["taskboard_web_session"]
+
+[[permission]]
+identifier = "deny-taskboard-web-session"
+description = "Denies the taskboard_web_session command without any pre-configured scope."
+commands.deny = ["taskboard_web_session"]

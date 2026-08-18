@@ -7,7 +7,11 @@ const mermaid = vi.hoisted(() => ({
   render: vi.fn(),
 }));
 vi.mock("mermaid", () => ({ default: mermaid }));
-vi.mock("../api", () => ({ resolvePersistedAttachmentUrl: (url: string) => url }));
+vi.mock("../api", () => ({
+  fetchTaskboard: vi.fn(),
+  resolvePersistedAttachmentUrl: (url: string) => url,
+  taskboardAttachmentContentPath: () => null,
+}));
 
 describe("MarkdownDocument", () => {
   beforeEach(() => {

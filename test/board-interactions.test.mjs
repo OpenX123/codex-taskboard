@@ -184,7 +184,7 @@ test("issue editing leaves workflow configuration on the project workflow board"
 
 test("comments stage, upload, render and delete their own attachments", () => {
   assert.match(apiSource, /export async function uploadCommentAttachment/);
-  assert.match(apiSource, /\/api\/comments\/\$\{encodeURIComponent\(commentId\)\}\/attachments/);
+  assert.match(apiSource, /\/v1\/comments\/\$\{encodeURIComponent\(commentId\)\}\/attachments/);
   assert.match(detailSource, /pendingCommentFiles/);
   assert.match(detailSource, /uploadCommentAttachment\(comment\.id, file\)/);
   assert.match(detailSource, /comment\.attachments[\s\S]*?\.filter\([\s\S]*?\.map\(\(attachment\) =>/);

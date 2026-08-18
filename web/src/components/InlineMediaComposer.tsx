@@ -15,11 +15,12 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import type { Attachment, Task } from "../types";
-import { attachmentContentUrl, resolvePersistedAttachmentUrl } from "../api";
+import { attachmentContentUrl } from "../api";
 import { useTaskboardI18n } from "../i18n";
 import { clipboardImages, fileKey, MAX_ATTACHMENT_SIZE } from "./PendingAttachments";
 import { LinearIcon } from "./LinearIcon";
 import { IssueMentionMenu } from "./IssueMentionMenu";
+import { AuthenticatedImage } from "./AuthenticatedImage";
 
 interface InlineTextSegment {
   id: string;
@@ -263,7 +264,7 @@ function PersistedImageBlock({
 
   return (
     <figure className="inline-media-image">
-      <img src={resolvePersistedAttachmentUrl(segment.url)} alt={segment.alt} />
+      <AuthenticatedImage src={segment.url} alt={segment.alt} />
       <button
         type="button"
         disabled={disabled}

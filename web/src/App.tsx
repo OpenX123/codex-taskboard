@@ -31,8 +31,8 @@ import {
   deleteProjectLabel as deleteProjectLabelRequest,
   deleteProject as deleteProjectRequest,
   getAiChatCatalog,
-  getCodexThreadProgress,
   getHostRuntime,
+  hideTaskboardWindow,
   getJiraConnection,
   getTask,
   getTaskboardRevision,
@@ -51,6 +51,7 @@ import {
   restoreTask as restoreTaskRequest,
   setApiText,
   setCurrentUserActor,
+  subscribeTaskboardEvents,
   syncJiraConnection,
   uploadAttachment,
   updateTask as updateTaskRequest,
@@ -61,6 +62,7 @@ import {
   assigneeTargetForActor,
 } from "./actors";
 import { BoardColumn } from "./components/BoardColumn";
+import { AgentActivityView } from "./components/AgentActivityView";
 import type { AiChatOpenThreadRequest } from "./components/AiChat";
 import { DashboardView } from "./components/DashboardView";
 import { IssueListView } from "./components/IssueListView";
@@ -75,6 +77,14 @@ import { ProjectAutomationMenu } from "./components/ProjectAutomationMenu";
 import { TaskboardIcon } from "./components/TaskboardIcon";
 import { TaskContextMenu } from "./components/TaskContextMenu";
 import { TaskDetail } from "./components/TaskDetail";
+import type { WorkspaceBindingSaveRequest } from "./components/TaskWorkspaceMapping";
+import {
+  isFormalCompanionRuntime,
+  readLegacyDeviceWorkspacePaths,
+  readLegacyProjectCodexIdentities,
+  writeLegacyDeviceWorkspacePaths,
+  writeLegacyProjectCodexIdentities,
+} from "./legacyLocalState";
 import {
   TaskEditor,
   type NewTaskCreateOptions,
@@ -82,6 +92,13 @@ import {
 } from "./components/TaskEditor";
 import { TaskFilterMenu } from "./components/TaskFilterMenu";
 import { taskboardStorage } from "./storage";
+import {
+  getRuntimeSnapshot,
+  listLogicalWorkspaces,
+  putWorkspaceBinding,
+  subscribeRuntimeInvalidations,
+  type RuntimeConnectionState,
+} from "./runtimeClient";
 import {
   installEmbeddedExternalLinkHandler,
   postEmbeddedHostMessage,
@@ -99,7 +116,6 @@ import {
   type OtherTaskTab,
 } from "./issueBoardStatuses";
 import {
-  normalizeCodexThreadId,
   taskCardPresentation,
   type TaskCardPresentation,
   type TaskConversationItem,
@@ -119,10 +135,13 @@ import {
   type CodexProjectIdentity,
   type CodexThreadBinding,
   type DevelopmentScan,
+  type Execution,
   type HostContext,
   type IssueRelationType,
   type JiraConnection,
+  type LogicalWorkspace,
   type Project,
+  type RuntimeSnapshot,
   type Task,
   type TaskboardMetadata,
   type TaskDraft,
@@ -140,7 +159,7 @@ import { createRevisionPoller, getRevisionPollingInterval } from "./revisionPoll
 
 type ConnectionState = "connecting" | "live" | "reconnecting";
 type Theme = "light" | "dark";
-type BoardView = "dashboard" | "issues" | "list" | "gantt" | "workflow";
+type BoardView = "issues" | "activity" | "dashboard" | "list" | "gantt" | "workflow";
 type DetailSourceScroll =
   | { projectId: string; view: "issues"; status: TaskStatus; scrollTop: number }
   | { projectId: string; view: "list"; scrollTop: number };
@@ -159,6 +178,11 @@ type TasksLoadError = {
 };
 type LoadError = ProjectLoadError | TasksLoadError;
 const SHOW_WORKFLOW_BOARD_ENTRY = false;
+const SHOW_LEGACY_BOARD_VIEWS = false;
+const SHOW_SECONDARY_TASKS_DRAWER = false;
+const SHOW_AI_CHAT = false;
+const SHOW_AUTOMATION = false;
+const SHOW_JIRA = false;
 const GANTT_ZOOM_OPTIONS: GanttZoom[] = ["day", "week", "month"];
 
 const AiChat = lazy(() => import("./components/AiChat").then((module) => ({
@@ -308,8 +332,6 @@ const DEFAULT_USER_ACTOR: ActorIdentity = {
 const GLOBAL_PROJECT_ID = "local";
 const RECENT_PROJECT_IDS_KEY = "taskboard.recentProjectIds.v1";
 const PROJECT_VIEW_KEY_PREFIX = "taskboard.project-view.v1.";
-const DEVICE_WORKSPACE_PATHS_KEY = "taskboard.deviceWorkspacePaths.v1";
-const PROJECT_CODEX_IDENTITIES_KEY = "taskboard.projectCodexIdentities.v1";
 const PROJECT_AUTOMATIONS_KEY = "taskboard.projectAutomations.v1";
 const ISSUE_READ_KEY_PREFIX = "taskboard.issue-read.v1";
 const FIRST_USE_COMPLETE_KEY = "taskboard.first-use-complete.v1";
@@ -335,9 +357,11 @@ function readIssueActivityKeys(storageKey: string): Record<string, string> {
 
 function readProjectBoardView(projectId: string): BoardView {
   const view = taskboardStorage.getItem(`${PROJECT_VIEW_KEY_PREFIX}${projectId}`);
-  return view === "dashboard" || view === "list" || view === "gantt" || view === "issues"
-    ? view
-    : "issues";
+  if (view === "issues" || view === "activity") return view;
+  if (SHOW_LEGACY_BOARD_VIEWS && (view === "dashboard" || view === "list" || view === "gantt")) {
+    return view;
+  }
+  return "issues";
 }
 
 function readRecentProjectIds(): string[] {
@@ -381,38 +405,8 @@ function getInitialTheme(): Theme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-function readDeviceWorkspacePaths(): Record<string, string> {
-  try {
-    const value = JSON.parse(taskboardStorage.getItem(DEVICE_WORKSPACE_PATHS_KEY) ?? "{}");
-    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-    return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => (
-      typeof entry[1] === "string" && entry[1].trim().length > 0
-    )));
-  } catch {
-    return {};
-  }
-}
-
-function readProjectCodexIdentities(): Record<string, CodexProjectIdentity> {
-  try {
-    const value = JSON.parse(taskboardStorage.getItem(PROJECT_CODEX_IDENTITIES_KEY) ?? "{}");
-    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-    return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, CodexProjectIdentity] => {
-      const identity = entry[1] as Partial<CodexProjectIdentity> | null;
-      return Boolean(
-        identity
-        && typeof identity.codexProjectId === "string"
-        && (identity.codexProjectKind === "local" || identity.codexProjectKind === "remote")
-        && typeof identity.codexHostId === "string"
-        && typeof identity.workspacePath === "string",
-      );
-    }));
-  } catch {
-    return {};
-  }
-}
-
 function readProjectAutomations(): ProjectAutomations {
+  if (isFormalCompanionRuntime()) return {};
   try {
     const value = JSON.parse(taskboardStorage.getItem(PROJECT_AUTOMATIONS_KEY) ?? "{}");
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
@@ -572,7 +566,6 @@ function LocalRealtimeSync({
   setAttachmentsRevision,
 }: LocalRealtimeSyncProps) {
   useEffect(() => {
-    const source = new EventSource(resolveTaskboardUrl("/api/events"));
     let refreshTimer: number | undefined;
     let refreshProjectsPending = false;
     let refreshTasksPending = false;
@@ -591,11 +584,10 @@ function LocalRealtimeSync({
       }, 120);
     };
 
-    const handleEvent = (event: Event) => {
-      const message = event as MessageEvent<string>;
+    const handleEvent = (event: { type: string; data: string }) => {
       let payload: { projectId?: string; taskId?: string; project?: Project } = {};
       try {
-        payload = JSON.parse(message.data) as {
+        payload = JSON.parse(event.data) as {
           projectId?: string;
           taskId?: string;
           project?: Project;
@@ -638,22 +630,26 @@ function LocalRealtimeSync({
       }
     };
 
-    EVENT_NAMES.forEach((name) => source.addEventListener(name, handleEvent));
-    source.onopen = () => {
-      setConnection("live");
-      scheduleRefresh({ projects: true, tasks: Boolean(selectedProjectId) });
-      if (selectedProjectId) void refreshWorkflowOptions(selectedProjectId);
-      if (detailTaskId) {
-        setCommentsRevision((current) => current + 1);
-        setAttachmentsRevision((current) => current + 1);
-      }
-    };
-    source.onerror = () => setConnection("reconnecting");
+    const unsubscribe = subscribeTaskboardEvents({
+      path: "/api/events",
+      onEvent: (event) => {
+        if (EVENT_NAMES.includes(event.type as (typeof EVENT_NAMES)[number])) handleEvent(event);
+      },
+      onOpen: () => {
+        setConnection("live");
+        scheduleRefresh({ projects: true, tasks: Boolean(selectedProjectId) });
+        if (selectedProjectId) void refreshWorkflowOptions(selectedProjectId);
+        if (detailTaskId) {
+          setCommentsRevision((current) => current + 1);
+          setAttachmentsRevision((current) => current + 1);
+        }
+      },
+      onError: () => setConnection("reconnecting"),
+    });
 
     return () => {
       window.clearTimeout(refreshTimer);
-      EVENT_NAMES.forEach((name) => source.removeEventListener(name, handleEvent));
-      source.close();
+      unsubscribe();
     };
   }, [
     detailTaskId,
@@ -671,6 +667,7 @@ function LocalRealtimeSync({
 
 export function App() {
   const query = useMemo(() => new URL(document.baseURI).searchParams, []);
+  const formalCompanion = isFormalCompanionRuntime();
   const host = query.get("host");
   const embedded = host === "codex" || host === "workbuddy";
   const undoShortcut = navigator.userAgent.includes("Macintosh") ? "⌘Z" : "Ctrl+Z";
@@ -686,17 +683,9 @@ export function App() {
   const [manageTaskboardSkillPath, setManageTaskboardSkillPath] = useState("");
   const [taskboardMetadata, setTaskboardMetadata] = useState<TaskboardMetadata | null>(null);
   const [localAiChatAvailable, setLocalAiChatAvailable] = useState(false);
-  const [aiImportReadyProjectId, setAiImportReadyProjectId] = useState<string | null>(null);
   const [aiThreads, setAiThreads] = useState<AiChatThread[]>([]);
   const [aiOpenThreadRequest, setAiOpenThreadRequest] = useState<AiChatOpenThreadRequest | null>(null);
   const [readActivityKeys, setReadActivityKeys] = useState<Record<string, string>>({});
-  const [codexThreadProgress, setCodexThreadProgress] = useState<
-    Record<string, {
-      completed: number | null;
-      total: number | null;
-      running: boolean;
-    } | null>
-  >({});
   const [processingNow, setProcessingNow] = useState(() => Date.now());
   const [recentProjectIds, setRecentProjectIds] = useState(readRecentProjectIds);
   const initialProjectId = query.get("project") ?? recentProjectIds[0] ?? GLOBAL_PROJECT_ID;
@@ -716,6 +705,9 @@ export function App() {
       ? actionError
       : text(actionError[0], actionError[1]);
   const [connection, setConnection] = useState<ConnectionState>("connecting");
+  const [runtimeConnection, setRuntimeConnection] = useState<RuntimeConnectionState>("connecting");
+  const [runtimeSnapshot, setRuntimeSnapshot] = useState<RuntimeSnapshot | null>(null);
+  const [logicalWorkspaces, setLogicalWorkspaces] = useState<LogicalWorkspace[]>([]);
   const [search, setSearch] = useState("");
   const [filters, setFilters] = useState(readTaskFilters);
   const [boardView, setBoardView] = useState<BoardView>(() => readProjectBoardView(initialProjectId));
@@ -765,8 +757,8 @@ export function App() {
   const [pendingProjectDelete, setPendingProjectDelete] = useState<ProjectChoice | null>(null);
   const [projectDeleteIssueCount, setProjectDeleteIssueCount] = useState<number | null>(null);
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
-  const [deviceWorkspacePaths, setDeviceWorkspacePaths] = useState(readDeviceWorkspacePaths);
-  const [projectCodexIdentities, setProjectCodexIdentities] = useState(readProjectCodexIdentities);
+  const [legacyDeviceWorkspacePaths, setDeviceWorkspacePaths] = useState(readLegacyDeviceWorkspacePaths);
+  const [legacyProjectCodexIdentities, setProjectCodexIdentities] = useState(readLegacyProjectCodexIdentities);
   const [projectAutomations, setProjectAutomations] = useState(readProjectAutomations);
   const [automationPending, setAutomationPending] = useState(false);
   const [automationError, setAutomationError] = useState<string | null>(null);
@@ -788,6 +780,38 @@ export function App() {
   const revisionPollingInterval = getRevisionPollingInterval(taskboardMetadata);
   const textRef = useRef(text);
   textRef.current = text;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let latestRevision = -1;
+    const refreshRuntime = async () => {
+      try {
+        const snapshot = await getRuntimeSnapshot(controller.signal);
+        if (snapshot.revision < latestRevision) return;
+        latestRevision = snapshot.revision;
+        setRuntimeSnapshot(snapshot);
+        setRuntimeConnection("live");
+      } catch (error) {
+        if ((error as Error).name !== "AbortError") setRuntimeConnection("unavailable");
+      }
+    };
+    void refreshRuntime();
+    subscribeRuntimeInvalidations({
+      signal: controller.signal,
+      onOpen: () => {
+        void refreshRuntime();
+      },
+      onInvalidation: () => {
+        void refreshRuntime();
+      },
+      onConnectionChange: setRuntimeConnection,
+    });
+    const timer = window.setInterval(() => void refreshRuntime(), 5_000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, []);
   setApiText(text);
   function errorMessage(error: unknown): string {
     if (error instanceof ApiError) return error.message;
@@ -818,6 +842,7 @@ export function App() {
   }, []);
 
   const rememberDeviceWorkspacePath = useCallback((projectId: string, workspacePath: string) => {
+    if (formalCompanion) return;
     if (projectId === GLOBAL_PROJECT_ID) return;
     const normalizedPath = workspacePath.trim();
     setDeviceWorkspacePaths((current) => {
@@ -827,10 +852,10 @@ export function App() {
       const next = { ...current };
       if (normalizedPath) next[projectId] = normalizedPath;
       else delete next[projectId];
-      taskboardStorage.setItem(DEVICE_WORKSPACE_PATHS_KEY, JSON.stringify(next));
+      writeLegacyDeviceWorkspacePaths(next);
       return next;
     });
-  }, []);
+  }, [formalCompanion]);
 
   const rememberProjectOpen = useCallback((projectId: string) => {
     setRecentProjectIds((current) => {
@@ -842,26 +867,52 @@ export function App() {
   }, []);
 
   const selectedProject = projects.find((project) => project.id === selectedProjectId) ?? null;
+  const formalRuntimeWorkspacePaths = useMemo(() => {
+    if (!formalCompanion || !runtimeSnapshot) return {};
+    const result: Record<string, string> = {};
+    for (const workspace of logicalWorkspaces) {
+      const binding = runtimeSnapshot.bindings.find((candidate) => (
+        candidate.workspaceId === workspace.id
+        && candidate.deviceId === runtimeSnapshot.deviceId
+        && candidate.hostId === runtimeSnapshot.hostId
+      ));
+      if (binding && !result[workspace.projectId]) {
+        result[workspace.projectId] = binding.absolutePath;
+      }
+    }
+    return result;
+  }, [formalCompanion, logicalWorkspaces, runtimeSnapshot]);
+  const formalRuntimeCodexIdentities = useMemo(() => {
+    if (!formalCompanion || !runtimeSnapshot) return {};
+    const result: Record<string, CodexProjectIdentity> = {};
+    for (const workspace of logicalWorkspaces) {
+      const binding = runtimeSnapshot.bindings.find((candidate) => (
+        candidate.workspaceId === workspace.id
+        && candidate.deviceId === runtimeSnapshot.deviceId
+        && candidate.hostId === runtimeSnapshot.hostId
+      ));
+      if (!binding?.codexProjectId || !binding.codexHostId || result[workspace.projectId]) continue;
+      const liveProject = hostContext?.projects?.find((project) => (
+        project.id === binding.codexProjectId
+        && project.hostId === binding.codexHostId
+      ));
+      if (!liveProject?.projectKind) continue;
+      result[workspace.projectId] = {
+        codexProjectId: binding.codexProjectId,
+        codexProjectKind: liveProject.projectKind,
+        codexHostId: binding.codexHostId,
+        workspacePath: binding.absolutePath,
+      };
+    }
+    return result;
+  }, [formalCompanion, hostContext?.projects, logicalWorkspaces, runtimeSnapshot]);
+  const deviceWorkspacePaths = formalCompanion
+    ? formalRuntimeWorkspacePaths
+    : legacyDeviceWorkspacePaths;
+  const projectCodexIdentities = formalCompanion
+    ? formalRuntimeCodexIdentities
+    : legacyProjectCodexIdentities;
   const isJiraProject = selectedProject?.source === "jira";
-  const aiImportProjectId = hasLoadedTasks
-    && tasks.length === 0
-    && selectedProject
-    && selectedProject.id !== GLOBAL_PROJECT_ID
-    && !isJiraProject
-    && localAiChatAvailable
-      ? selectedProject.id
-      : null;
-  useEffect(() => {
-    setAiImportReadyProjectId(null);
-    if (!aiImportProjectId) return;
-    const controller = new AbortController();
-    void getAiChatCatalog(aiImportProjectId, controller.signal)
-      .then(() => {
-        if (!controller.signal.aborted) setAiImportReadyProjectId(aiImportProjectId);
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [aiImportProjectId, selectedProject]);
   useLayoutEffect(() => {
     if (selectedProject) rememberProjectOpen(selectedProject.id);
   }, [rememberProjectOpen, selectedProject]);
@@ -869,9 +920,11 @@ export function App() {
     ...DEFAULT_USER_ACTOR,
     name: text("本地用户", "Local user"),
   };
-  const selectedDeviceWorkspacePath = selectedProjectId === GLOBAL_PROJECT_ID
-    ? undefined
-    : deviceWorkspacePaths[selectedProjectId];
+  const selectedDeviceWorkspacePath = formalCompanion
+    ? deviceWorkspacePaths[selectedProjectId]
+    : selectedProjectId === GLOBAL_PROJECT_ID
+      ? undefined
+      : deviceWorkspacePaths[selectedProjectId];
   const selectedProjectAutomation = projectAutomations[selectedProjectId];
   const automationProjectContext = useMemo<Partial<CodexProjectIdentity> & {
     unavailableReason: string | null;
@@ -887,6 +940,15 @@ export function App() {
     }
 
     const savedIdentity = projectCodexIdentities[selectedProject.id];
+    if (formalCompanion && savedIdentity) {
+      if (!manageTaskboardSkillPath) {
+        return { unavailableReason: text(
+          "任务面板还没有读取到 Skill 路径",
+          "Taskboard has not received the Skill path",
+        ) };
+      }
+      return { ...savedIdentity, unavailableReason: null };
+    }
     if (savedIdentity?.codexProjectKind === "remote") {
       const liveProject = hostContext?.projects?.find(
         (project) => project.id === savedIdentity.codexProjectId,
@@ -916,24 +978,29 @@ export function App() {
     const directCodexProject = hostContext?.projects?.find(
       (project) => project.id === effectiveCodexProjectId,
     );
-    const workspacePath = (
-      directCodexProject?.projectKind === "remote"
-        ? directCodexProject.workspacePath
-        : undefined
-    )
-      ?? deviceWorkspacePaths[selectedProject.id]
-      ?? selectedProject.workspacePath
-      ?? directCodexProject?.workspacePath
-      ?? (
-        directCodexProject && hostContext?.projectId === effectiveCodexProjectId
-          ? hostContext?.workspacePath
-          : undefined
-      );
+    const workspacePath = formalCompanion
+      ? deviceWorkspacePaths[selectedProject.id]
+      : (
+          directCodexProject?.projectKind === "remote"
+            ? directCodexProject.workspacePath
+            : undefined
+        )
+        ?? deviceWorkspacePaths[selectedProject.id]
+        ?? selectedProject.workspacePath
+        ?? directCodexProject?.workspacePath
+        ?? (
+          directCodexProject && hostContext?.projectId === effectiveCodexProjectId
+            ? hostContext?.workspacePath
+            : undefined
+        );
     const codexProjectId = directCodexProject
+      && (!formalCompanion || directCodexProject.workspacePath === workspacePath)
       ? directCodexProject.id
-      : hostContext?.projects?.find(
-        (project) => (deviceWorkspacePaths[project.id] ?? project.workspacePath) === workspacePath,
-      )?.id;
+      : hostContext?.projects?.find((project) => (
+        formalCompanion
+          ? project.workspacePath === workspacePath
+          : (deviceWorkspacePaths[project.id] ?? project.workspacePath) === workspacePath
+      ))?.id;
 
     if (!workspacePath || !codexProjectId) {
       return { unavailableReason: text(
@@ -958,6 +1025,7 @@ export function App() {
   }, [
     deviceWorkspacePaths,
     embedded,
+    formalCompanion,
     hostContext,
     manageTaskboardSkillPath,
     projectCodexIdentities,
@@ -1126,10 +1194,12 @@ export function App() {
       if (record) next[projectId] = record;
       else delete next[projectId];
       projectAutomationsRef.current = next;
-      taskboardStorage.setItem(PROJECT_AUTOMATIONS_KEY, JSON.stringify(next));
+      if (!formalCompanion) {
+        taskboardStorage.setItem(PROJECT_AUTOMATIONS_KEY, JSON.stringify(next));
+      }
       return next;
     });
-  }, []);
+  }, [formalCompanion]);
 
   const sendAutomationRequest = useCallback((
     operation: "ensure-active" | "pause" | "list" | "apply-policy",
@@ -1680,7 +1750,9 @@ export function App() {
       const [nextProjects, metadata, workspaces] = await Promise.all([
         listProjects(signal),
         getTaskboardMetadata(signal),
-        listDeviceWorkspaces(signal),
+        formalCompanion
+          ? Promise.resolve<Record<string, string>>({})
+          : listDeviceWorkspaces(signal),
       ]);
       if (requestId !== projectsRequestRef.current) return;
       const nextJiraConnection = await getJiraConnection(signal);
@@ -1697,13 +1769,15 @@ export function App() {
       ));
       setManageTaskboardSkillPath(metadata.manageTaskboardSkillPath ?? "");
       setLocalAiChatAvailable(metadata.capabilities?.localAiChat === true);
-      setDeviceWorkspacePaths((current) => {
-        const next = { ...current, ...workspaces };
-        delete next[GLOBAL_PROJECT_ID];
-        if (JSON.stringify(next) === JSON.stringify(current)) return current;
-        taskboardStorage.setItem(DEVICE_WORKSPACE_PATHS_KEY, JSON.stringify(next));
-        return next;
-      });
+      if (!formalCompanion) {
+        setDeviceWorkspacePaths((current) => {
+          const next = { ...current, ...workspaces };
+          delete next[GLOBAL_PROJECT_ID];
+          if (JSON.stringify(next) === JSON.stringify(current)) return current;
+          writeLegacyDeviceWorkspacePaths(next);
+          return next;
+        });
+      }
       setProjects(nextProjects);
       setJiraConnection(nextJiraConnection);
       setSelectedProjectId((current) => {
@@ -1727,7 +1801,7 @@ export function App() {
         });
       }
     }
-  }, []);
+  }, [formalCompanion]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1800,6 +1874,7 @@ export function App() {
     if (!selectedProjectId) {
       setTasks([]);
       setArchivedTasks([]);
+      setLogicalWorkspaces([]);
       setHasLoadedTasks(false);
       return;
     }
@@ -1808,6 +1883,18 @@ export function App() {
     void refreshTasks(selectedProjectId, { signal: controller.signal });
     return () => controller.abort();
   }, [refreshTasks, selectedProjectId]);
+
+  useEffect(() => {
+    if (!selectedProjectId) return;
+    const controller = new AbortController();
+    setLogicalWorkspaces([]);
+    void listLogicalWorkspaces(selectedProjectId, controller.signal)
+      .then((workspaces) => setLogicalWorkspaces(workspaces))
+      .catch((error) => {
+        if ((error as Error).name !== "AbortError") setActionError(errorMessage(error));
+      });
+    return () => controller.abort();
+  }, [selectedProjectId]);
 
   useEffect(() => {
     if (!isJiraProject || !selectedProjectId) return;
@@ -1842,6 +1929,11 @@ export function App() {
       setDevelopmentScan({ workspacePath: null, contexts: [] });
       return;
     }
+    if (formalCompanion && !selectedDeviceWorkspacePath) {
+      setDevelopmentScan({ workspacePath: null, contexts: [] });
+      setDevelopmentScanLoading(false);
+      return;
+    }
     const controller = new AbortController();
     const codexProjectId = selectedProjectId === GLOBAL_PROJECT_ID ? hostContext?.projectId : selectedProjectId;
     const codexThreadId = hostContext?.threadId ?? detailTask?.threadId ?? undefined;
@@ -1869,6 +1961,7 @@ export function App() {
     return () => controller.abort();
   }, [
     detailTask?.threadId,
+    formalCompanion,
     hostContext?.projectId,
     hostContext?.threadId,
     rememberDeviceWorkspacePath,
@@ -1997,14 +2090,38 @@ export function App() {
         event.preventDefault();
         document.getElementById("task-search")?.focus();
       }
-      if (event.key === "Escape" && detailTaskId) {
-        closeTaskDetail();
+      if (event.key === "Escape") {
+        if (detailTaskId) {
+          event.preventDefault();
+          closeTaskDetail();
+          return;
+        }
+        const overlayOpen = Boolean(document.querySelector(
+          '[role="dialog"], [aria-modal="true"], [role="menu"]',
+        ));
+        if (!overlayOpen && !editor && !otherTasksOpen && !ganttViewMenuOpen) {
+          event.preventDefault();
+          void hideTaskboardWindow().catch(() => {
+            // Hiding is a companion-only convenience. A transient service
+            // failure must not replace the board's normal error surface.
+          });
+        }
       }
     }
 
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [boardView, contextMenu, detailTaskId, editor, isJiraProject, projectMenuOpen, selectedProjectId]);
+  }, [
+    boardView,
+    contextMenu,
+    detailTaskId,
+    editor,
+    ganttViewMenuOpen,
+    isJiraProject,
+    otherTasksOpen,
+    projectMenuOpen,
+    selectedProjectId,
+  ]);
 
   const filteredTasks = useMemo(() => {
     return tasks.filter(
@@ -2019,46 +2136,13 @@ export function App() {
   const activeFilterCount = taskFilterCount(filters);
   const hasActiveTaskFilters = Boolean(search.trim()) || activeFilterCount > 0;
 
-  const trackedCodexThreadIds = useMemo(() => [...new Set(tasks
-    .filter((task) => task.status === "in_progress" && task.threadId)
-    .map((task) => normalizeCodexThreadId(task.threadId))
-    .filter(Boolean))].sort(), [tasks]);
-  const trackedCodexThreadIdsKey = trackedCodexThreadIds.join(",");
-
-  useEffect(() => {
-    if (trackedCodexThreadIds.length === 0) {
-      setCodexThreadProgress({});
-      return;
-    }
-    let disposed = false;
-    const sync = async () => {
-      try {
-        const progress = await getCodexThreadProgress(trackedCodexThreadIds);
-        if (!disposed) {
-          setCodexThreadProgress((current) => (
-            JSON.stringify(current) === JSON.stringify(progress) ? current : progress
-          ));
-        }
-      } catch {}
-    };
-    void sync();
-    const timer = window.setInterval(sync, 2_000);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
-  }, [trackedCodexThreadIdsKey]);
-
   const tasksByStatus = useMemo(() => {
     return Object.fromEntries(
       TASK_STATUSES.map((status) => [status, filteredTasks.filter((task) => task.status === status)]),
     ) as Record<TaskStatus, Task[]>;
   }, [filteredTasks]);
 
-  const hasBlockedTasks = tasks.some((task) => task.status === "blocked");
-  const mainStatuses = hasBlockedTasks
-    ? MAIN_STATUSES
-    : MAIN_STATUSES.filter((status) => status !== "blocked");
+  const mainStatuses = MAIN_STATUSES;
   const mainBoardMinWidth = (mainStatuses.length * 300) + ((mainStatuses.length - 1) * 24);
   const mainBoardMaxWidth = (mainStatuses.length * 400) + ((mainStatuses.length - 1) * 24);
   const otherTasksColumnCount = mainStatuses.length + 1;
@@ -2070,24 +2154,71 @@ export function App() {
     const runningNativeThreadId = hostContext?.threadRunning
       ? hostContext.threadId ?? null
       : null;
-    const taskThreadId = normalizeCodexThreadId(task.threadId);
     return [task.id, taskCardPresentation(
       task,
       aiThreads,
       unread,
       runningNativeThreadId,
       hostContext?.threadTodoProgress ?? null,
-      taskThreadId ? codexThreadProgress[taskThreadId] ?? null : undefined,
     )];
   })) as Record<string, TaskCardPresentation>, [
     aiThreads,
-    codexThreadProgress,
     hostContext?.threadId,
     hostContext?.threadRunning,
     hostContext?.threadTodoProgress,
     readActivityKeys,
     tasks,
   ]);
+  const runtimeByTaskId = useMemo(() => {
+    const latest: Record<string, Execution | undefined> = {};
+    for (const execution of runtimeSnapshot?.executions ?? []) {
+      const current = latest[execution.taskId];
+      if (!current || new Date(execution.statusChangedAt) > new Date(current.statusChangedAt)) {
+        latest[execution.taskId] = execution;
+      }
+    }
+    return latest;
+  }, [runtimeSnapshot]);
+
+  async function saveWorkspaceBinding({
+    workspace,
+    absolutePath,
+    codexProjectId,
+    codexHostId,
+    version,
+  }: WorkspaceBindingSaveRequest) {
+    if (!runtimeSnapshot) {
+      throw new Error(text(
+        "运行时身份不可用，无法安全保存本机映射。",
+        "Runtime identity is unavailable, so the local mapping cannot be saved safely.",
+      ));
+    }
+    const { deviceId, hostId } = runtimeSnapshot;
+    const previous = runtimeSnapshot.bindings.find((binding) => (
+      binding.workspaceId === workspace.id
+      && binding.deviceId === deviceId
+      && binding.hostId === hostId
+    ));
+    const binding = await putWorkspaceBinding(workspace.id, {
+      version,
+      deviceId,
+      hostId,
+      codexProjectId,
+      codexHostId,
+      absolutePath,
+      repoFingerprint: previous?.repoFingerprint ?? null,
+    });
+    setRuntimeSnapshot((current) => {
+      if (!current || current.deviceId !== deviceId || current.hostId !== hostId) return current;
+      const bindings = current.bindings.filter((candidate) => !(
+        candidate.workspaceId === binding.workspaceId
+        && candidate.deviceId === binding.deviceId
+        && candidate.hostId === binding.hostId
+      ));
+      return { ...current, bindings: [...bindings, binding] };
+    });
+    return binding;
+  }
   const hasRunningTask = useMemo(
     () => Object.values(taskPresentations).some((presentation) => presentation.processing.running),
     [taskPresentations],
@@ -2595,6 +2726,7 @@ export function App() {
   function codexProjectContextForTaskProject(taskboardProjectId: string) {
     const taskboardProject = projects.find((project) => project.id === taskboardProjectId);
     const savedIdentity = projectCodexIdentities[taskboardProjectId];
+    if (formalCompanion && savedIdentity) return savedIdentity;
     if (savedIdentity?.codexProjectKind === "remote") {
       const liveProject = hostContext?.projects?.find(
         (project) => project.id === savedIdentity.codexProjectId,
@@ -2611,12 +2743,18 @@ export function App() {
     const directCodexProject = hostContext?.projects?.find(
       (project) => project.id === effectiveCodexProjectId,
     );
-    const mappedWorkspacePath = taskboardProjectId === GLOBAL_PROJECT_ID
-      ? directCodexProject?.workspacePath ?? hostContext?.workspacePath
-      : deviceWorkspacePaths[taskboardProjectId]
-        ?? taskboardProject?.workspacePath
-        ?? directCodexProject?.workspacePath;
-    const codexProject = directCodexProject ?? hostContext?.projects?.find(
+    const mappedWorkspacePath = formalCompanion
+      ? deviceWorkspacePaths[taskboardProjectId]
+      : taskboardProjectId === GLOBAL_PROJECT_ID
+        ? directCodexProject?.workspacePath ?? hostContext?.workspacePath
+        : deviceWorkspacePaths[taskboardProjectId]
+          ?? taskboardProject?.workspacePath
+          ?? directCodexProject?.workspacePath;
+    if (!mappedWorkspacePath) return null;
+    const codexProject = directCodexProject
+      && (!formalCompanion || directCodexProject.workspacePath === mappedWorkspacePath)
+      ? directCodexProject
+      : hostContext?.projects?.find(
       (project) => project.workspacePath === mappedWorkspacePath,
     );
     if (!codexProject) return null;
@@ -2624,7 +2762,7 @@ export function App() {
       codexProjectId: codexProject.id,
       codexProjectKind: codexProject.projectKind ?? "local" as const,
       codexHostId: codexProject.hostId ?? "local",
-      workspacePath: mappedWorkspacePath ?? codexProject.workspacePath,
+      workspacePath: mappedWorkspacePath,
     };
   }
 
@@ -2933,7 +3071,7 @@ export function App() {
   }
 
   function openTaskInThread(task: Task) {
-    const worktreePath = task.developmentContext?.type === "worktree"
+    const worktreePath = !formalCompanion && task.developmentContext?.type === "worktree"
       ? task.developmentContext.path
       : null;
     const savedRemoteIdentity = projectCodexIdentities[task.projectId]?.codexProjectKind === "remote"
@@ -2951,16 +3089,18 @@ export function App() {
       ));
       return;
     }
-    const workspacePath = worktreePath
-      ?? codexProjectContext?.workspacePath
-      ?? selectedDeviceWorkspacePath
-      ?? selectedProject?.workspacePath
-      ?? (
-        selectedProject?.id === GLOBAL_PROJECT_ID
-        || hostContext?.projectId === selectedProject?.id
-          ? hostContext?.workspacePath
-          : undefined
-      );
+    const workspacePath = formalCompanion
+      ? codexProjectContext?.workspacePath ?? selectedDeviceWorkspacePath
+      : worktreePath
+        ?? codexProjectContext?.workspacePath
+        ?? selectedDeviceWorkspacePath
+        ?? selectedProject?.workspacePath
+        ?? (
+          selectedProject?.id === GLOBAL_PROJECT_ID
+          || hostContext?.projectId === selectedProject?.id
+            ? hostContext?.workspacePath
+            : undefined
+        );
     const instruction = `e-taskboard 处理任务面板任务 ${task.identifier}，并同步进度状态。`;
 
     if (!embedded || window.parent === window) {
@@ -3042,10 +3182,10 @@ export function App() {
           if (!project) throw error;
         }
       }
-      if (choice.codexIdentity) {
+      if (choice.codexIdentity && !formalCompanion) {
         setProjectCodexIdentities((current) => {
           const next = { ...current, [project!.id]: choice.codexIdentity! };
-          taskboardStorage.setItem(PROJECT_CODEX_IDENTITIES_KEY, JSON.stringify(next));
+          writeLegacyProjectCodexIdentities(next);
           return next;
         });
         rememberDeviceWorkspacePath(project.id, choice.codexIdentity.workspacePath);
@@ -3175,12 +3315,14 @@ export function App() {
         taskboardStorage.setItem(RECENT_PROJECT_IDS_KEY, JSON.stringify(next));
         return next;
       });
-      setProjectCodexIdentities((current) => {
-        const next = { ...current };
-        delete next[project.id];
-        taskboardStorage.setItem(PROJECT_CODEX_IDENTITIES_KEY, JSON.stringify(next));
-        return next;
-      });
+      if (!formalCompanion) {
+        setProjectCodexIdentities((current) => {
+          const next = { ...current };
+          delete next[project.id];
+          writeLegacyProjectCodexIdentities(next);
+          return next;
+        });
+      }
       setPendingProjectDelete(null);
       setProjectDeleteIssueCount(null);
       if (selectedProjectId === project.id) changeProject(GLOBAL_PROJECT_ID);
@@ -3335,19 +3477,21 @@ export function App() {
                         {project.id === selectedProjectId && <span className="project-menu-check" aria-hidden="true"><LinearIcon name="check" /></span>}
                       </button>
                     ))}
-                    <button
-                      type="button"
-                      role="menuitem"
-                      disabled={openingProjectId !== null}
-                      onClick={openJiraDialog}
-                    >
-                      <LinearIcon className="project-avatar" name="link" />
-                      <span>
-                        {jiraConnection?.configured
-                          ? text("Jira 设置", "Jira settings")
-                          : text("连接 Jira", "Connect Jira")}
-                      </span>
-                    </button>
+                    {SHOW_JIRA && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={openingProjectId !== null}
+                        onClick={openJiraDialog}
+                      >
+                        <LinearIcon className="project-avatar" name="link" />
+                        <span>
+                          {jiraConnection?.configured
+                            ? text("Jira 设置", "Jira settings")
+                            : text("连接 Jira", "Connect Jira")}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       role="menuitem"
@@ -3366,7 +3510,7 @@ export function App() {
           <div ref={dragRegionRef} className="workspace-drag-region" aria-hidden="true" />
 
           <div className="header-actions">
-            {selectedProjectId && (
+            {SHOW_AUTOMATION && selectedProjectId && (
               <ProjectAutomationMenu
                 automation={selectedProjectAutomation}
                 pending={automationPending}
@@ -3404,38 +3548,52 @@ export function App() {
 
         {selectedProjectId && !detailTask && <div className="board-toolbar">
           <div className="view-tabs" aria-label={text("看板视图", "Board views")}>
-            <button
-              className={`view-tab${boardView === "dashboard" ? " active" : ""}`}
-              type="button"
-              aria-pressed={boardView === "dashboard"}
-              onClick={() => selectBoardView("dashboard")}
-            >
-              {text("仪表盘", "Dashboard")}
-            </button>
+            {SHOW_LEGACY_BOARD_VIEWS && (
+              <button
+                className={`view-tab${boardView === "dashboard" ? " active" : ""}`}
+                type="button"
+                aria-pressed={boardView === "dashboard"}
+                onClick={() => selectBoardView("dashboard")}
+              >
+                {text("仪表盘", "Dashboard")}
+              </button>
+            )}
             <button
               className={`view-tab${boardView === "issues" ? " active" : ""}`}
               type="button"
               aria-pressed={boardView === "issues"}
               onClick={() => selectBoardView("issues")}
             >
-              {text("议题看板", "Issue board")}
+              {text("任务看板", "Task board")}
             </button>
             <button
-              className={`view-tab${boardView === "list" ? " active" : ""}`}
+              className={`view-tab${boardView === "activity" ? " active" : ""}`}
               type="button"
-              aria-pressed={boardView === "list"}
-              onClick={() => selectBoardView("list")}
+              aria-pressed={boardView === "activity"}
+              onClick={() => selectBoardView("activity")}
             >
-              {text("列表视图", "List")}
+              {text("Agent 动态", "Agent activity")}
             </button>
-            <button
-              className={`view-tab${boardView === "gantt" ? " active" : ""}`}
-              type="button"
-              aria-pressed={boardView === "gantt"}
-              onClick={() => selectBoardView("gantt")}
-            >
-              {text("甘特图", "Gantt")}
-            </button>
+            {SHOW_LEGACY_BOARD_VIEWS && (
+              <>
+                <button
+                  className={`view-tab${boardView === "list" ? " active" : ""}`}
+                  type="button"
+                  aria-pressed={boardView === "list"}
+                  onClick={() => selectBoardView("list")}
+                >
+                  {text("列表视图", "List")}
+                </button>
+                <button
+                  className={`view-tab${boardView === "gantt" ? " active" : ""}`}
+                  type="button"
+                  aria-pressed={boardView === "gantt"}
+                  onClick={() => selectBoardView("gantt")}
+                >
+                  {text("甘特图", "Gantt")}
+                </button>
+              </>
+            )}
             {SHOW_WORKFLOW_BOARD_ENTRY && (
               <button
                 className={`view-tab${boardView === "workflow" ? " active" : ""}`}
@@ -3507,7 +3665,7 @@ export function App() {
               filters={filters}
               onChange={setFilters}
             />
-            {boardView === "issues" && (
+            {SHOW_SECONDARY_TASKS_DRAWER && boardView === "issues" && (
               <button
                 className={`other-tasks-trigger${otherTasksOpen ? " is-open" : ""}`}
                 type="button"
@@ -3549,6 +3707,13 @@ export function App() {
           <TaskDetail
             key={detailTask.id}
             task={detailTask}
+            executions={(runtimeSnapshot?.executions ?? []).filter(
+              (execution) => execution.taskId === detailTask.id,
+            )}
+            workspaces={logicalWorkspaces}
+            workspaceBindings={runtimeSnapshot?.bindings ?? []}
+            runtimeDeviceId={runtimeSnapshot?.deviceId}
+            runtimeHostId={runtimeSnapshot?.hostId}
             tasks={tasks}
             currentUser={currentUser}
             availableLabels={availableLabels}
@@ -3571,34 +3736,33 @@ export function App() {
             onOpenInThread={openTaskInThread}
             onCopy={(text, message) => void copyText(text, message)}
             openingThread={openingThreadTaskId === detailTask.id}
+            onSaveWorkspaceBinding={saveWorkspaceBinding}
             onError={setActionError}
           />
         ) : hasLoadedTasks
           && tasks.length === 0
-          && selectedProject
-          && aiImportReadyProjectId === selectedProject.id ? (
+          && selectedProject ? (
           <div className="page-empty">
             <h2>{text("当前项目还没有任务", "This project has no issues yet")}</h2>
             <p>{text(
-              "让 Codex 检查当前项目目录对应的对话，并整理任务状态。",
-              "Ask Codex to inspect conversations for this project directory and organize their task status.",
+              "创建一个待规划或待处理任务，Codex 就可以通过 Plugin 读取、认领并回报进度。",
+              "Create a backlog or todo task so Codex can read, claim, and report progress through the plugin.",
             )}</p>
             <button
               className="button primary"
               type="button"
-              onClick={() => setAiOpenThreadRequest((current) => ({
-                projectId: selectedProject.id,
-                issueId: null,
-                composerText: text(
-                  "只检查当前项目目录对应的 Codex 对话。请将其中已完成、处理中和待执行的任务整理并导入当前项目的 Taskboard。",
-                  "Only inspect Codex conversations associated with the current project directory. Organize completed, in-progress, and pending tasks, then import them into this project's Taskboard.",
-                ),
-                requestId: (current?.requestId ?? 0) + 1,
-              }))}
+              onClick={() => setEditor({ task: null, status: "todo" })}
             >
-              {text("导入当前项目任务状态", "Import current project task status")}
+              {text("创建第一个任务", "Create the first task")}
             </button>
           </div>
+        ) : boardView === "activity" ? (
+          <AgentActivityView
+            snapshot={runtimeSnapshot}
+            connection={runtimeConnection}
+            tasks={tasks}
+            onOpenTask={openTaskDetail}
+          />
         ) : boardView === "dashboard" ? (
           <DashboardView
             key={selectedProjectId}
@@ -3642,11 +3806,11 @@ export function App() {
               key={selectedProject?.id ?? GLOBAL_PROJECT_ID}
               projectId={selectedProject?.id ?? GLOBAL_PROJECT_ID}
               projectName={selectedProject?.name ?? text("当前项目", "Current project")}
-              workspacePath={
-                selectedDeviceWorkspacePath
-                ?? developmentScan.workspacePath
-                ?? hostContext?.workspacePath
-              }
+              workspacePath={formalCompanion
+                ? selectedDeviceWorkspacePath
+                : selectedDeviceWorkspacePath
+                  ?? developmentScan.workspacePath
+                  ?? hostContext?.workspacePath}
               revision={workflowRevision}
               onWorkflowsChange={setWorkflowOptions}
             />
@@ -3683,6 +3847,7 @@ export function App() {
                         status={status}
                         tasks={tasksByStatus[status]}
                         presentations={taskPresentations}
+                        runtimes={runtimeByTaskId}
                         now={processingNow}
                         emptyMessage={hasActiveTaskFilters
                           ? text("当前筛选下无匹配议题", "No issues match the current filters")
@@ -3711,7 +3876,7 @@ export function App() {
                     ))}
                   </div>
                 </div>
-                {otherTasksMounted && (
+                {SHOW_SECONDARY_TASKS_DRAWER && otherTasksMounted && (
                   <OtherTasksPanel
                     open={otherTasksVisible}
                     activeTab={otherTasksTab}
@@ -3776,7 +3941,7 @@ export function App() {
         </div>
       )}
 
-      {jiraDialogOpen && (
+      {SHOW_JIRA && jiraDialogOpen && (
         <JiraConnectionDialog
           connection={jiraConnection}
           saving={jiraSaving}
@@ -4010,7 +4175,7 @@ export function App() {
         />
       )}
 
-      {localAiChatAvailable && (
+      {SHOW_AI_CHAT && localAiChatAvailable && (
         <Suspense fallback={null}>
           <AiChat
             available

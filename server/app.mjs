@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { chmod, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -21,6 +21,7 @@ import { withoutTaskboardLauncherEnvironment } from "../shared/codex-environment
 import { executableCommand } from "../shared/executable-command.mjs";
 import { normalizeWorkflowSnapshot } from "../shared/workflow-control-flow.mjs";
 import { AiChatService } from "./ai-chat.mjs";
+import { AppServerObserver } from "./app-server-observer.mjs";
 import { resolveAiWorkspace, resolveMappedAiWorkspace } from "./ai-chat-catalog.mjs";
 import { createCloudConfigStore } from "./cloud-config.mjs";
 import {
@@ -32,6 +33,14 @@ import { ApiError, TaskboardDatabase } from "./database.mjs";
 import { createJiraConfigStore } from "./jira-config.mjs";
 import { createJiraIntegration } from "./jira-integration.mjs";
 import { ProjectSummaryService } from "./project-summary.mjs";
+import { RuntimeDatabase } from "./runtime-database.mjs";
+import {
+  removeOwnerOnlyRuntimeDescriptorIfCurrent,
+  writeOwnerOnlyRuntimeDescriptor,
+} from "./runtime-descriptor.mjs";
+import { TaskClaimCoordinator } from "./task-claim.mjs";
+import { V1EventHub } from "./v1-events.mjs";
+import { createV1Router } from "./v1-router.mjs";
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const execFileAsync = promisify(execFile);
@@ -74,6 +83,21 @@ const CONTENT_TYPES = new Map([
   [".woff", "font/woff"],
   [".woff2", "font/woff2"],
 ]);
+const APPLICATION_CONTENT_SECURITY_POLICY = [
+  "default-src 'none'",
+  "base-uri 'none'",
+  "connect-src 'self'",
+  "font-src 'self' data:",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+  "img-src 'self' data: blob:",
+  "manifest-src 'self'",
+  "media-src 'self' data: blob:",
+  "object-src 'none'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "worker-src 'self' blob:",
+].join("; ");
 
 function sendJson(response, status, value, headers = {}) {
   const body = JSON.stringify(value);
@@ -195,6 +219,82 @@ function assertLoopbackRequest(request) {
   ) {
     throw new ApiError(403, "LOCAL_ONLY", "This endpoint is only available on this device");
   }
+}
+
+function isLoopbackHostname(value) {
+  const host = normalizeHostname(value);
+  return host === "localhost" || isLoopbackAddress(host);
+}
+
+function assertV1OriginAndLoopback(request, allowOpaqueOrigin = false) {
+  if (!isLoopbackAddress(request.socket.remoteAddress)) {
+    throw new ApiError(403, "LOCAL_ONLY", "v1 is only available on this device");
+  }
+  let host;
+  try {
+    host = new URL(`http://${request.headers.host ?? ""}`).hostname;
+  } catch {
+    throw new ApiError(403, "INVALID_HOST", "v1 requires a loopback Host");
+  }
+  if (!isLoopbackHostname(host)) {
+    throw new ApiError(403, "INVALID_HOST", "v1 requires a loopback Host");
+  }
+
+  const origin = request.headers.origin;
+  if (!origin) return;
+  if (origin === "app://-") return;
+  if (allowOpaqueOrigin && origin === "null") return;
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    throw new ApiError(403, "INVALID_ORIGIN", "v1 requires a loopback Origin");
+  }
+  if (
+    !["http:", "https:"].includes(parsed.protocol)
+    || !isLoopbackHostname(parsed.hostname)
+  ) {
+    throw new ApiError(403, "INVALID_ORIGIN", "v1 requires a loopback Origin");
+  }
+}
+
+function assertV1Bearer(request, expectedTokens) {
+  const authorization = request.headers.authorization;
+  const match = typeof authorization === "string" ? authorization.match(/^Bearer (.+)$/i) : null;
+  const supplied = match?.[1] ?? "";
+  const suppliedBuffer = Buffer.from(supplied, "utf8");
+  const valid = expectedTokens.some((expectedToken) => {
+    if (!expectedToken) return false;
+    const expectedBuffer = Buffer.from(expectedToken, "utf8");
+    return expectedBuffer.length === suppliedBuffer.length
+      && timingSafeEqual(expectedBuffer, suppliedBuffer);
+  });
+  if (!valid) {
+    throw new ApiError(401, "UNAUTHORIZED", "A valid Bearer token is required");
+  }
+}
+
+function setV1CorsHeaders(request, response) {
+  const origin = request.headers.origin;
+  if (!origin) return;
+  response.setHeader("access-control-allow-origin", origin);
+  response.setHeader("access-control-allow-methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+  response.setHeader(
+    "access-control-allow-headers",
+    [
+      "authorization",
+      "content-type",
+      "idempotency-key",
+      "x-taskboard-client",
+      "x-taskboard-filename",
+      "x-taskboard-protocol",
+      "x-taskboard-user-avatar",
+      "x-taskboard-user-id",
+      "x-taskboard-user-name",
+    ].join(", "),
+  );
+  response.setHeader("access-control-expose-headers", "idempotency-replayed");
+  response.setHeader("vary", "origin");
 }
 
 function assertPlainObject(value) {
@@ -562,7 +662,7 @@ function requestHeader(request, name) {
 }
 
 function actorFromRequest(request) {
-  if (request.headers["x-taskboard-client"] === "taskctl") {
+  if (["taskctl", "codex-plugin-mcp"].includes(request.headers["x-taskboard-client"])) {
     return CODEX_AGENT_ACTOR;
   }
 
@@ -1084,6 +1184,7 @@ async function serveStatic(request, response, pathname, staticDirectory) {
   const body = await readFile(filename);
   const headers = {
     "cache-control": path.basename(filename) === "index.html" ? "no-cache" : "public, max-age=31536000, immutable",
+    "content-security-policy": APPLICATION_CONTENT_SECURITY_POLICY,
     "content-length": body.length,
     "content-type": CONTENT_TYPES.get(path.extname(filename).toLowerCase()) ?? "application/octet-stream",
   };
@@ -1373,9 +1474,32 @@ export function resolveServerOptions(options = {}) {
   if (instanceToken && !/^[a-f0-9-]{32,128}$/i.test(instanceSecret)) {
     throw new Error("CODEX_TASKBOARD_INSTANCE_SECRET must be set in launcher mode");
   }
+  const configuredOwnerToken = String(
+    options.ownerToken ?? process.env.CODEX_TASKBOARD_TOKEN ?? "",
+  ).trim();
+  const ownerToken = configuredOwnerToken || randomBytes(32).toString("hex");
+  if (!/^[A-Za-z0-9._~-]{32,512}$/.test(ownerToken)) {
+    throw new Error("CODEX_TASKBOARD_TOKEN must contain 32 to 512 safe token characters");
+  }
+  const webToken = String(
+    options.webToken ?? process.env.CODEX_TASKBOARD_WEB_TOKEN ?? "",
+  ).trim();
+  if (webToken && !/^[A-Za-z0-9._~-]{32,512}$/.test(webToken)) {
+    throw new Error("CODEX_TASKBOARD_WEB_TOKEN must contain 32 to 512 safe token characters");
+  }
+  if (webToken && webToken === ownerToken) {
+    throw new Error("CODEX_TASKBOARD_WEB_TOKEN must differ from CODEX_TASKBOARD_TOKEN");
+  }
+  const configuredDescriptorPath = options.runtimeDescriptorPath
+    ?? process.env.CODEX_TASKBOARD_DESCRIPTOR_PATH
+    ?? path.join(dataDirectory, "runtime-descriptor.json");
   return {
     dataDirectory,
     databasePath: options.databasePath ?? path.join(dataDirectory, "taskboard.sqlite"),
+    runtimeDatabasePath: options.runtimeDatabasePath ?? path.join(dataDirectory, "runtime.sqlite"),
+    runtimeDescriptorPath: configuredDescriptorPath === false || configuredDescriptorPath === ""
+      ? null
+      : path.resolve(String(configuredDescriptorPath)),
     attachmentsDirectory: options.attachmentsDirectory ?? path.join(dataDirectory, "attachments"),
     cloudConfigPath: options.cloudConfigPath ?? path.join(dataDirectory, "cloud-companion.json"),
     jiraConfigPath: options.jiraConfigPath ?? path.join(dataDirectory, "jira-connection.json"),
@@ -1389,6 +1513,20 @@ export function resolveServerOptions(options = {}) {
       ?? path.join(codexHome, "process_manager", "chat_processes.json"),
     instanceToken,
     instanceSecret,
+    ownerToken,
+    webToken,
+    ownerTokenRequired: configuredOwnerToken.length > 0,
+    appServerObserverEnabled: options.appServerObserverEnabled
+      ?? ["1", "true"].includes(
+        String(process.env.CODEX_TASKBOARD_APP_SERVER_OBSERVER ?? "").toLowerCase(),
+      ),
+    appServerObserverTrustExecutionEvents: options.appServerObserverTrustExecutionEvents === true,
+    // The Dashi cloud implementation is retained only as upstream-compatible
+    // source for migration work. It is deliberately not exposed by the beta
+    // companion or by an environment variable.
+    legacyCloudEnabled: options.legacyCloudEnabled === true,
+    deviceId: String(options.deviceId ?? process.env.CODEX_TASKBOARD_DEVICE_ID ?? "local-device"),
+    hostId: String(options.hostId ?? process.env.CODEX_TASKBOARD_HOST_ID ?? "local"),
     version: String(
       options.version ?? process.env.CODEX_TASKBOARD_VERSION ?? "development",
     ).trim(),
@@ -1403,22 +1541,77 @@ export function resolvePort(value = process.env.CODEX_TASKBOARD_PORT ?? "47823")
   return port;
 }
 
-export function resolveHost(value = process.env.CODEX_TASKBOARD_HOST ?? "0.0.0.0") {
+export function resolveHost(value = process.env.CODEX_TASKBOARD_HOST ?? "127.0.0.1") {
   const host = String(value).trim();
-  if (host !== "127.0.0.1" && host !== "0.0.0.0") {
-    throw new Error("CODEX_TASKBOARD_HOST must be 127.0.0.1 or 0.0.0.0");
+  if (host !== "127.0.0.1") {
+    throw new Error("CODEX_TASKBOARD_HOST must be 127.0.0.1");
   }
   return host;
 }
 
 export function createTaskboardServer(options = {}) {
   const resolved = resolveServerOptions(options);
+  const startedAt = new Date().toISOString();
   const codexProcessEnvironment = withoutTaskboardLauncherEnvironment(
     options.processEnv ?? process.env,
   );
   const routePrefix = resolved.instanceToken ? `/${resolved.instanceToken}` : "";
   const database = new TaskboardDatabase(resolved.databasePath);
+  const runtimeDatabase = new RuntimeDatabase(resolved.runtimeDatabasePath);
+  runtimeDatabase.importLegacyState(database.prepareLegacyRuntimeMigration(), {
+    deviceId: resolved.deviceId,
+    hostId: resolved.hostId,
+  });
+  const taskClaimCoordinator = new TaskClaimCoordinator({ database, runtimeDatabase });
   const events = new EventHub();
+  const v1Events = new V1EventHub({
+    currentRevision: () => runtimeDatabase.getRevision(),
+  });
+  const emitWindowControl = options.emitWindowControl ?? ((message) => {
+    console.log(JSON.stringify(message));
+  });
+  const routeV1 = createV1Router({
+    database,
+    runtimeDatabase,
+    deviceId: resolved.deviceId,
+    hostId: resolved.hostId,
+    taskClaimCoordinator,
+    events: v1Events,
+    attachmentsDirectory: resolved.attachmentsDirectory,
+    inlineAttachmentTypes: INLINE_ATTACHMENT_TYPES,
+    parseAttachmentHeaders,
+    readBody,
+    readJson,
+    sendJson,
+    sendEmpty,
+    methodNotAllowed,
+    actorFromRequest,
+    onBoardOpen: options.onBoardOpen ?? ((target) => {
+      const task = target.taskId ? database.getTask(target.taskId) : null;
+      emitWindowControl({
+        type: "taskboard.window.show",
+        target: {
+          projectId: target.projectId ?? task?.projectId ?? null,
+          taskId: target.taskId,
+          taskIdentifier: task?.identifier ?? null,
+        },
+      });
+    }),
+    onBoardHide: options.onBoardHide ?? (() => {
+      emitWindowControl({ type: "taskboard.window.hide" });
+    }),
+  });
+  const appServerObserver = new AppServerObserver({
+    enabled: resolved.appServerObserverEnabled,
+    codexExecutable: resolved.codexExecutable,
+    processEnv: codexProcessEnvironment,
+    runtimeDatabase,
+    deviceId: resolved.deviceId,
+    hostId: resolved.hostId,
+    trustExecutionEvents: resolved.appServerObserverTrustExecutionEvents,
+    onRuntimeChange: (scope, revision) => v1Events.emit(scope, revision),
+  });
+  let runtimeDescriptor = null;
   let clientStorageWrite = Promise.resolve();
 
   async function readClientStorage() {
@@ -1449,9 +1642,37 @@ export function createTaskboardServer(options = {}) {
     });
     await clientStorageWrite;
   }
-  const cloudConfig = options.cloudConfigStore ?? createCloudConfigStore({
-    configPath: resolved.cloudConfigPath,
-  });
+  const localOnlyCloudConfig = {
+    async read() {
+      return {
+        version: 1,
+        remoteUrl: null,
+        actorName: null,
+        sharedKey: null,
+        projectMappings: {},
+      };
+    },
+    async configure() {
+      throw new ApiError(
+        404,
+        "CLOUD_NOT_AVAILABLE_IN_BETA",
+        "Cloud collaboration is not available in Codex Taskboard 2.0 beta",
+      );
+    },
+    async clearCloud() {
+      return this.read();
+    },
+    async setProjectWorkspace() {
+      throw new ApiError(
+        404,
+        "CLOUD_NOT_AVAILABLE_IN_BETA",
+        "Legacy project mappings are not available in Codex Taskboard 2.0 beta",
+      );
+    },
+  };
+  const cloudConfig = resolved.legacyCloudEnabled
+    ? (options.cloudConfigStore ?? createCloudConfigStore({ configPath: resolved.cloudConfigPath }))
+    : localOnlyCloudConfig;
   const jiraConfig = options.jiraConfigStore ?? createJiraConfigStore({
     configPath: resolved.jiraConfigPath,
   });
@@ -1752,38 +1973,57 @@ export function createTaskboardServer(options = {}) {
         request.url = `${incomingUrl.pathname.slice(routePrefix.length) || "/"}${incomingUrl.search}`;
       }
 
-      assertTrustedNetworkRequest(request, Boolean(resolved.instanceToken));
+      const url = new URL(request.url, "http://127.0.0.1");
+      const pathname = url.pathname;
       const origin = request.headers.origin;
-      const trustedEmbedOrigin = TRUSTED_EMBED_ORIGINS.has(origin)
-        || (Boolean(resolved.instanceToken) && origin === "null");
-      if (trustedEmbedOrigin) {
-        response.setHeader("access-control-allow-origin", origin);
-        response.setHeader("access-control-allow-methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
-        response.setHeader(
-          "access-control-allow-headers",
-          request.headers["access-control-request-headers"] ?? "content-type",
-        );
-        response.setHeader("access-control-expose-headers", "x-codex-taskboard-proof");
-        response.setHeader("access-control-allow-private-network", "true");
-        response.setHeader("vary", "origin");
+      const isV1Route = pathname.startsWith("/v1/");
+      const isOwnerApiRoute = isV1Route
+        || (resolved.ownerTokenRequired && pathname.startsWith("/api/"));
+      if (isOwnerApiRoute) {
+        assertV1OriginAndLoopback(request, Boolean(resolved.instanceToken));
+        setV1CorsHeaders(request, response);
         if (request.method === "OPTIONS") {
           response.writeHead(204);
           response.end();
           return;
         }
-      }
-      if (resolved.instanceToken && origin === "app://-") {
-        const challenge = request.headers["x-codex-taskboard-challenge"];
-        if (typeof challenge !== "string" || !/^[a-f0-9]{32,128}$/i.test(challenge)) {
-          throw new ApiError(401, "INVALID_INSTANCE_CHALLENGE", "Launcher challenge is required");
+        assertV1Bearer(request, [resolved.ownerToken, resolved.webToken]);
+      } else {
+        assertTrustedNetworkRequest(request, Boolean(resolved.instanceToken));
+        const trustedEmbedOrigin = TRUSTED_EMBED_ORIGINS.has(origin)
+          || (Boolean(resolved.instanceToken) && origin === "null");
+        if (trustedEmbedOrigin) {
+          response.setHeader("access-control-allow-origin", origin);
+          response.setHeader("access-control-allow-methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+          response.setHeader(
+            "access-control-allow-headers",
+            request.headers["access-control-request-headers"] ?? "content-type",
+          );
+          response.setHeader("access-control-expose-headers", "x-codex-taskboard-proof");
+          response.setHeader("access-control-allow-private-network", "true");
+          response.setHeader("vary", "origin");
+          if (request.method === "OPTIONS") {
+            response.writeHead(204);
+            response.end();
+            return;
+          }
         }
-        response.setHeader(
-          "x-codex-taskboard-proof",
-          createHmac("sha256", resolved.instanceSecret).update(challenge).digest("hex"),
-        );
+        if (resolved.instanceToken && origin === "app://-") {
+          const challenge = request.headers["x-codex-taskboard-challenge"];
+          if (typeof challenge !== "string" || !/^[a-f0-9]{32,128}$/i.test(challenge)) {
+            throw new ApiError(401, "INVALID_INSTANCE_CHALLENGE", "Launcher challenge is required");
+          }
+          response.setHeader(
+            "x-codex-taskboard-proof",
+            createHmac("sha256", resolved.instanceSecret).update(challenge).digest("hex"),
+          );
+        }
       }
-      const url = new URL(request.url, "http://127.0.0.1");
-      const pathname = url.pathname;
+
+      if (isV1Route) {
+        await routeV1(request, response, url);
+        return;
+      }
       const isLocalAiRoute = pathname === "/api/local/ai" || pathname.startsWith("/api/local/ai/");
       if (isLocalAiRoute) {
         assertAiLoopbackRequest(request);
@@ -1830,7 +2070,7 @@ export function createTaskboardServer(options = {}) {
         return methodNotAllowed(response, ["GET", "PATCH"]);
       }
 
-      if (pathname === "/api/local/codex-thread-progress") {
+      if (resolved.instanceToken && pathname === "/api/local/codex-thread-progress") {
         if (request.method !== "GET") return methodNotAllowed(response, ["GET"]);
         if ([...url.searchParams.keys()].some((key) => key !== "threadId")) {
           throw new ApiError(400, "UNKNOWN_QUERY_PARAMETER", "Only 'threadId' is supported");
@@ -1909,6 +2149,13 @@ export function createTaskboardServer(options = {}) {
       }
 
       if (pathname === "/api/local/cloud-session") {
+        if (!resolved.legacyCloudEnabled) {
+          throw new ApiError(
+            404,
+            "CLOUD_NOT_AVAILABLE_IN_BETA",
+            "Cloud collaboration is not available in Codex Taskboard 2.0 beta",
+          );
+        }
         if ([...url.searchParams.keys()].length > 0) {
           throw new ApiError(400, "UNKNOWN_QUERY_PARAMETER", "Cloud session routes do not accept query parameters");
         }
@@ -2890,12 +3137,18 @@ export function createTaskboardServer(options = {}) {
   let listening = false;
   return {
     database,
+    runtimeDatabase,
+    appServerObserver,
     aiChat,
     server,
     options: resolved,
+    ownerToken: resolved.ownerToken,
+    get runtimeDescriptor() {
+      return runtimeDescriptor;
+    },
     async listen({ host = "127.0.0.1", port = resolvePort(), fd = null } = {}) {
-      if (host !== "127.0.0.1" && host !== "0.0.0.0") {
-        throw new Error("Taskboard server must bind to 127.0.0.1 or 0.0.0.0");
+      if (host !== "127.0.0.1") {
+        throw new Error("Taskboard server must bind to 127.0.0.1");
       }
       if (fd !== null && (!Number.isInteger(fd) || fd < 3 || fd > 255)) {
         throw new Error("Taskboard server listen fd must be an inherited file descriptor");
@@ -2915,7 +3168,32 @@ export function createTaskboardServer(options = {}) {
         else server.listen({ fd });
       });
       listening = true;
-      return server.address();
+      const address = server.address();
+      if (address && typeof address !== "string" && !isLoopbackAddress(address.address)) {
+        await new Promise((resolve) => server.close(() => resolve()));
+        listening = false;
+        throw new Error("Taskboard server inherited a non-loopback listener");
+      }
+      if (resolved.runtimeDescriptorPath && address && typeof address !== "string") {
+        try {
+          runtimeDescriptor = await writeOwnerOnlyRuntimeDescriptor(
+            resolved.runtimeDescriptorPath,
+            {
+              pid: process.pid,
+              origin: `http://127.0.0.1:${address.port}`,
+              token: resolved.ownerToken,
+              serviceVersion: resolved.version,
+              startedAt,
+            },
+          );
+        } catch (error) {
+          await new Promise((resolve) => server.close(() => resolve()));
+          listening = false;
+          throw error;
+        }
+      }
+      appServerObserver.start();
+      return address;
     },
     async close() {
       const serverClosed = listening
@@ -2923,14 +3201,29 @@ export function createTaskboardServer(options = {}) {
             server.close((error) => error ? reject(error) : resolve());
           })
         : Promise.resolve();
+      appServerObserver.close();
       events.close();
+      v1Events.close();
       for (const response of aiEventResponses) response.end();
       aiEventResponses.clear();
       await aiChat.close();
       await projectSummary.close();
       await serverClosed;
       listening = false;
+      let descriptorRemovalError = null;
+      if (resolved.runtimeDescriptorPath) {
+        try {
+          await removeOwnerOnlyRuntimeDescriptorIfCurrent(resolved.runtimeDescriptorPath, {
+            pid: process.pid,
+            token: resolved.ownerToken,
+          });
+        } catch (error) {
+          descriptorRemovalError = error;
+        }
+      }
+      runtimeDatabase.close();
       database.close();
+      if (descriptorRemovalError) throw descriptorRemovalError;
     },
   };
 }

@@ -1,4 +1,10 @@
 {
-  "appleTeamId": "Q6HZ9PD6YB",
-  "nodeTeamId": "HX7739G8FX"
+  "appleTeamId": "9Y3KFUUCJG",
+  "nodeTeamId": "HX7739G8FX",
+  "updater": {
+    "enabled": true,
+    "endpoint": "https://raw.githubusercontent.com/OpenX123/homebrew-tap/main/updater/codex-taskboard-beta.json",
+    "privateKeyEnv": "TAURI_SIGNING_PRIVATE_KEY",
+    "keyOwner": "OpenX123"
+  }
 }

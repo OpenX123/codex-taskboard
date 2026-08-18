@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "codex-taskboard": {
+      "command": "./bin/taskboard-mcp",
+      "args": ["--stdio"],
+      "cwd": ".",
+      "env_vars": [
+        "CODEX_HOME",
+        "CODEX_THREAD_ID",
+        "CODEX_TASKBOARD_DESCRIPTOR_PATH",
+        "CODEX_TASKBOARD_NODE"
+      ]
+    }
+  }
+}

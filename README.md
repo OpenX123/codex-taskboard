@@ -2,181 +2,122 @@
 
 # Codex Taskboard
 
-A local-first issue board that runs in a browser and can be embedded in Codex through the standalone CDP launcher or its injection script. The same HTTP API powers the React UI and the `taskctl` CLI used by the bundled Codex Skill.
+Codex Taskboard is an unofficial, local-first task board for Codex. It combines a signed Tauri companion, a loopback-only Node service, SQLite, a public Codex plugin, and a small MCP adapter.
 
-![Codex Taskboard product screenshot](docs/assets/codex-taskboard.png)
+The companion does not patch Codex, inject renderer code, open a second Codex profile, or copy Codex cookies and private databases. Codex task observation is an optional adapter; task CRUD remains available when that adapter is unavailable.
 
-## Requirements
+> Codex Taskboard is an unofficial companion for Codex and is not affiliated with or endorsed by OpenAI.
 
-- Node.js 22.5 or newer
-- macOS App and DMG builds: Xcode Command Line Tools and Rust 1.88 or newer with the `aarch64-apple-darwin` and `x86_64-apple-darwin` targets. `npm install` installs the Tauri CLI used by this project.
-- Windows NSIS builds: the Microsoft Store Codex App, Rust 1.88 or newer, and Visual Studio Build Tools with the C++ workload and Windows SDK.
+## Beta scope
 
-## Run locally
+Version `2.0.0-beta.1` targets macOS and a single local user:
+
+- a resizable `720 × 760` floating panel, menu bar entry, `⌥⌘B`, and the plugin's `board_open` tool;
+- multiple projects and seven manual workflow states: Backlog, Todo, In progress, Blocked, In review, Done, and Canceled;
+- task details, comments, attachments, labels, relations, execution history, and Agent Activity;
+- explicit separation between manual task state and observed Codex runtime state;
+- loopback-only HTTP, a per-launch 256-bit bearer token, and owner-only runtime metadata;
+- a bundled plugin with domain-level MCP tools and no hooks.
+
+Execution success never marks a task Done. Only an explicit user action can move a task to Done.
+
+Cloud sync, Jira, the workflow canvas, panel-hosted AI chat, and Windows/Linux packages are not part of this beta.
+
+## Install
+
+After the first signed beta release and Homebrew tap are available:
 
 ```bash
-npm install
+brew install --cask openx123/tap/codex-taskboard && taskboard setup
+```
+
+`taskboard setup` installs the Git marketplace/plugin integration, starts the companion, runs `taskboard doctor`, and tells you when Codex Desktop must be restarted. It is safe to run more than once.
+
+If you already use Dashi, import its data before setup because Codex Taskboard keeps an isolated data directory and never overwrites an existing target:
+
+```bash
+taskboard import-dashi --dry-run
+taskboard import-dashi
+taskboard setup
+```
+
+The import uses a verified SQLite snapshot, copies only regular attachment files, and leaves the Dashi source unchanged. See [Importing legacy Dashi data](docs/dashi-import.md).
+
+For a source checkout:
+
+```bash
+npm ci
 npm run build
-npm start
-```
-
-Open <http://127.0.0.1:47823>. The SQLite database is stored at `.data/taskboard.sqlite`.
-
-For development with live frontend reload:
-
-```bash
-npm run dev
-```
-
-The Vite UI runs at <http://127.0.0.1:5173> and proxies API requests to the local service.
-
-## Use the CLI
-
-Run it from the project:
-
-```bash
-npm run taskctl -- project create \
-  --id my-project \
-  --name "My project" \
-  --workspace-path /absolute/path/to/repository
-
-npm run taskctl -- issue create \
-  --project my-project \
-  --title "Implement the next slice" \
-  --status todo \
-  --priority high \
-  --labels product,mvp
-```
-
-Use `npm link` if you want `taskctl` on your shell path. Set `CODEX_TASKBOARD_URL` to point the CLI at another local or LAN service. Cloud deployments are configured through the **loopback companion** (device-local loopback service for auth and path mapping—not a chat persona) with `taskctl cloud login`.
-
-## Install the Codex Skill
-
-Copy or symlink `skills/manage-taskboard` into the Codex skills directory, then start a new Codex task:
-
-```bash
-ln -s /absolute/path/to/codex-taskboard/skills/manage-taskboard \
-  ~/.codex/skills/manage-taskboard
-```
-
-The Skill teaches Codex to inspect an issue, move it to `in_progress`, use optimistic versions, verify the work, and then move it to `in_review`; it moves the issue to `done` only after the user explicitly confirms acceptance or asks to mark it complete.
-
-## Embed in Codex
-
-### Manual: use a dedicated CDP port
-
-Keep the existing Codex window open. From the Taskboard repository, start a second Codex instance with a dedicated CDP port:
-
-```bash
-open -n -a /Applications/ChatGPT.app --args \
-  --remote-debugging-port=9231 \
-  --remote-allow-origins=http://127.0.0.1:9231
-```
-
-After the new Codex window appears, run the injector in another terminal:
-
-```bash
-CODEX_TASKBOARD_HOST=127.0.0.1 \
-npm run codex:inject -- --port 9231 --open
-```
-
-Keep the injector terminal running while using the embedded panel. The original Codex window remains unchanged, and the new window receives the Taskboard sidebar entry. If port `9231` is occupied, use another port in both commands.
-
-### Recommended: launch an independent Taskboard window with one command
-
-Keep existing Codex windows open and run:
-
-```bash
-CODEX_TASKBOARD_HOST=127.0.0.1 npm run codex
-```
-
-This starts the local Taskboard service when needed, launches the official macOS Codex app with an independent profile and loopback-only port `9231`, waits for the main renderer and sidebar, injects a native-looking Taskboard entry after Plugins, and keeps watching both the service and replacement renderers. Existing Codex windows remain unchanged. Keep this command running while using the embedded panel. The launcher does not modify `ChatGPT.app` or its `app.asar`.
-
-The source launcher writes its authenticated endpoint to `.data/launcher-runtime.json`. A `taskctl` command installed with `npm link` reads this file by default, so a normal shell and a Codex task opened from the panel use the same Taskboard service without an extra environment variable.
-
-### macOS App: open and inject without a terminal
-
-For Tauri development, run:
-
-```bash
 npm run app:dev
 ```
 
-To build the local App and DMG, install the two Rust targets once, then run the build:
+Requirements are Node.js 22.5+, Rust 1.88+, Xcode Command Line Tools, and both Apple Rust targets for a universal build.
+
+## Architecture
+
+```text
+Codex Desktop / CLI
+        │ Plugin skill + MCP stdio
+        ▼
+taskboard-mcp ── Bearer + loopback /v1 ── TaskboardCore
+                                                ├── taskboard.sqlite
+Tauri panel ─── Bearer + loopback /v1 ─────────┤
+                                                ├── runtime.sqlite
+                                                └── optional codex app-server stdio
+```
+
+The public `/v1` API is shared by the UI, CLI, and MCP adapter. Server-sent events contain only `{ revision, scope }` invalidation hints; clients fetch a fresh snapshot after first connection and every reconnect.
+
+The first public beta keeps automatic App Server observation disabled and reports that source as `unavailable`: the cross-process status feed did not meet the hard reliability gate. Agent Activity therefore uses explicit, task-bound claim/progress/terminal reports from the Skill and MCP adapter. This affects only runtime badges, never task CRUD or manual workflow state. The in-tree observer remains fail-closed test coverage for a later compatible release.
+
+The current public Codex plugin format packages skills, MCP servers, resources, and lifecycle hooks, but does not expose a native Desktop sidebar/window contribution. The beta therefore uses a normal companion window and does not simulate a Codex sidebar button.
+
+## Local data and security
+
+The signed app stores business data and device-local runtime state under the macOS Application Support directory for Codex Taskboard. The service binds only to loopback. CLI/MCP use the owner-only descriptor token; the WebView obtains a separate per-launch token through origin- and window-restricted Tauri IPC. Bearer credentials are never placed in URLs, browser storage, or normal logs.
+
+The beta does not upload task data, prompts, absolute paths, thread mappings, tokens, or diagnostics. See [PRIVACY.md](PRIVACY.md).
+
+## CLI
+
+```bash
+taskboard setup
+taskboard doctor
+taskboard open
+taskboard ctl project list
+taskboard ctl project create --id my-project --name "My project" --idempotency-key project-my-project
+taskboard ctl issue list --project my-project
+taskboard ctl issue create --project my-project --title "Implement the next slice" --idempotency-key task-next-slice
+taskboard ctl comment add TASK-1 --body "Verified locally" --idempotency-key comment-task-1-verified
+taskboard ctl issue relation add TASK-1 --type blocks --issue TASK-2 --if-version 3
+taskboard ctl attachment upload --task TASK-1 --file ./notes.md --idempotency-key attachment-task-1-notes
+```
+
+The lower-level `taskctl` command remains available for scripts. Standard project, task, comment, relation, and attachment commands require the owner-only schema v2 runtime descriptor, call authenticated `/v1` routes, and print the API's direct JSON DTO. The CLI generates an idempotency key for create-style requests when one is omitted; scripts should pass a stable `--idempotency-key` when retrying the same logical operation. Updates send an explicit or freshly fetched optimistic `version`.
+
+Cloud commands fail closed with `CLOUD_NOT_AVAILABLE_IN_BETA`; the retained upstream Cloudflare source is not reachable from the beta companion. Device path mapping, thread/development-context options, and explicit legacy endpoint overrides do not yet have equivalent `/v1` CLI contracts. See [Plugin installation and CLI compatibility](docs/plugin-installation.md#taskctl-v1-and-legacy-compatibility).
+
+## Development and verification
+
+```bash
+npm run typecheck
+npm run build
+npm test
+npm run plugin:validate
+cargo check --manifest-path src-tauri/Cargo.toml
+```
+
+Build a universal unsigned local app with:
 
 ```bash
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run app:build
 ```
 
-Open `src-tauri/target/universal-apple-darwin/release/bundle/macos/Codex Taskboard.app` from Finder. The DMG is in `src-tauri/target/universal-apple-darwin/release/bundle/dmg/`. If you only want the stable App, download the current DMG from [GitHub Releases](https://github.com/chuspeeism/dashi-taskboard/releases/latest).
+Public releases are built by GitHub Actions, signed with Developer ID, notarized, stapled, and checked against the fork's own updater metadata. A release is not considered published until those checks and the Homebrew lifecycle tests pass.
 
-The App contains its own Node runtime, Taskboard service, built web UI, Skill, CLI wrapper, and injection script. It starts the service, launches the official Codex app, waits for the renderer, injects the sidebar entry, and opens the panel without showing a terminal window. The App can be copied away from this checkout; the target Mac only needs the official Codex app and does not need this repository, a system Node installation, or a separate Codex CLI installation. Taskboard data is stored in `~/Library/Application Support/Codex Taskboard`, and launcher output is written to `~/Library/Logs/Codex Taskboard/codex-taskboard-launcher.log`.
+## Upstream and license
 
-### Windows code signing
+Codex Taskboard is based on [Dashi Taskboard](https://github.com/chuspeeism/dashi-taskboard). Upstream attribution and Apache-2.0 terms are retained in [LICENSE](LICENSE) and [NOTICE](NOTICE). Product changes are maintained in this fork and upstream tags are integrated deliberately.
 
-For official Windows releases after the application is approved: **Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).** Current Windows CI artifacts remain unsigned until that approval. See the [Code signing policy](docs/code-signing-policy.md), [Privacy policy](PRIVACY.md), and [Windows uninstall instructions](docs/windows-uninstall.md).
-
-The local build uses ad-hoc code signing for direct verification. A public macOS download still needs Developer ID signing and Apple notarization.
-
-### Windows App: tray launcher and bundled Taskboard
-
-Install the official Codex App from the Microsoft Store. To build the current-user NSIS installer on Windows x64, run:
-
-```powershell
-npm ci
-npm run app:build:windows
-```
-
-The installer is written to `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. It installs a tray launcher, bundled Node runtime, local service, built web UI, Skill, `taskctl.cmd`, and injection script. Taskboard data is stored in `%APPDATA%\Codex Taskboard`; logs are stored in `%LOCALAPPDATA%\Codex Taskboard\Logs`; the Skill is copied to `%USERPROFILE%\.agents\skills\manage-taskboard`.
-
-Windows CI artifacts are intentionally unsigned and do not auto-update. Review [the code-signing policy](docs/code-signing-policy.md) before distributing a build. See [Windows uninstall](docs/windows-uninstall.md) for retained-data behavior.
-
-Codex 26.715.52143 ships a renderer CSP that blocks arbitrary HTTP iframes. The launcher therefore enables CDP CSP bypass, reloads that renderer once, installs the document-start script, and waits until the Taskboard OOPIF is actually loaded. CDP is unauthenticated to other processes on the same machine, so only run trusted local code while the launcher is active.
-
-To inject into a Codex instance that was already launched with CDP by another method, run:
-
-```bash
-npm run codex:inject -- --port 9229 --open
-```
-
-This command also stays resident so the injected tab can restart Taskboard after a service exit. Stop it with `Ctrl-C`.
-
-The script adds a Taskboard entry to the Codex sidebar and renders the iframe across Codex's complete main workspace, including the contextual titlebar area so Taskboard's own header does not leave an empty strip. That full rectangular header is placed above Electron's draggable layer and marked `no-drag`; because the native contextual actions are suppressed while Taskboard is active, its own actions use their normal edge padding without an artificial right-side gap. The native sidebar stays mounted, while the previous page selection and contextual header are temporarily suppressed; choosing another Codex page restores them.
-
-“在对话中打开” selects the corresponding native Codex project when one is available and opens an unsent native composer with an `e-taskboard` instruction and the issue's actual identifier. The installed Skill is selected implicitly from that instruction, so the composer does not add a `$manage-taskboard` mention. A conversation is attributed only after it actually processes the issue: `taskctl` reads Codex's `CODEX_THREAD_ID` and records that ID on the issue or comment mutation. Recorded IDs are clickable through Codex's native route bridge. Each issue can bind either one Git branch or one worktree; the options are scanned from the selected Codex project's repository instead of being typed by hand. The integration uses Codex's existing project, composer, and route markers; it does not patch React, replace `fetch`, load private chunks, or edit Codex data files.
-
-To use a different UI origin, set `window.__CODEX_TASKBOARD_URL__` before the user script runs.
-
-## Configuration
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `CODEX_TASKBOARD_HOST` | `0.0.0.0` | HTTP bind address; use `127.0.0.1` to disable LAN access |
-| `CODEX_TASKBOARD_PORT` | `47823` | Local HTTP port |
-| `CODEX_TASKBOARD_DATA_DIR` | `.data` | SQLite data directory |
-| `CODEX_TASKBOARD_URL` | `http://127.0.0.1:47823` | CLI API origin |
-
-`npm start` prints both the local URL and the available LAN URLs. Teammates on the same trusted network can open one of those LAN URLs and use the same taskboard service. Task, comment, and attachment changes are broadcast to every open client through server-sent events; reconnecting clients perform a full refresh so changes made while disconnected are not missed. A teammate using `taskctl` can point it at the shared service with `CODEX_TASKBOARD_URL=http://<host-ip>:47823`.
-
-LAN mode has no account authentication: anyone on the trusted local network who can reach the URL can read and write the taskboard. Public internet and cloud deployment require an authenticated deployment boundary.
-
-## Share through Cloudflare
-
-For two trusted collaborators, the taskboard can run on Cloudflare with Worker Static Assets and API routes, D1 as the authoritative business database, and a private R2 bucket for attachments. The deployment uses HTTPS Basic Authentication with a shared password and refreshes open boards after a global revision changes.
-
-Each device keeps its own project checkout mapping and continues to use a local companion for Codex, Git/worktree, Skill, and MCP capabilities. Cloud mode never falls back to or double-writes the local SQLite database.
-
-See [Cloud collaboration](docs/cloud-collaboration.md) for owner deployment, existing GitHub installation setup, password rotation, local path mapping, and the one-time local-data migration flow.
-
-## Verify
-
-```bash
-npm run check
-```
-
-This runs TypeScript checking, a production frontend build, the component tests, and the server/CLI/injection test suite.
-
-## Task Markdown
-
-Task descriptions and comments support GFM, including tables and task lists. Fenced `mermaid` blocks are rendered as read-only diagrams after the viewer loads; the diagram source remains available when rendering fails. Markdown HTML comments, such as `<!-- trace-analysis:v1 ... -->`, are hidden from the rendered document. Raw HTML is not enabled.
+OpenAI, Codex, and ChatGPT are trademarks of their respective owners. This project uses its own name, iconography, bundle identifier, data directory, and update channel.

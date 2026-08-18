@@ -24,10 +24,11 @@ function cssBlock(selector) {
 }
 
 test("the issue workspace projects the seven statuses into adaptive main and secondary groups", () => {
-  assert.deepEqual(statusList("MAIN_STATUSES"), ["todo", "in_progress", "blocked", "in_review"]);
+  assert.deepEqual(statusList("MAIN_STATUSES"), ["backlog", "todo", "in_progress", "blocked", "in_review", "done", "canceled"]);
   assert.deepEqual(statusList("SECONDARY_STATUSES"), ["backlog", "done", "canceled"]);
   assert.match(statusSource, /satisfies readonly TaskStatus\[\]/);
-  assert.match(appSource, /const mainStatuses = hasBlockedTasks[\s\S]*?MAIN_STATUSES\.filter\(\(status\) => status !== "blocked"\)/);
+  assert.match(appSource, /const mainStatuses = MAIN_STATUSES/);
+  assert.match(appSource, /const SHOW_SECONDARY_TASKS_DRAWER = false/);
   assert.match(appSource, /mainStatuses\.map\(\(status\) => \([\s\S]*?<BoardColumn/);
   assert.match(appSource, /mainStatuses\.map\(\(status\) => \([\s\S]*?className="loading-column"/);
   assert.match(boardColumnSource, /todo: \{ label: "等待认领", tone: "todo" \}/);
@@ -37,6 +38,7 @@ test("the issue workspace projects the seven statuses into adaptive main and sec
 });
 
 test("other tasks is a closed-by-default non-modal panel with archived issues", () => {
+  assert.match(appSource, /SHOW_SECONDARY_TASKS_DRAWER && otherTasksMounted && \([\s\S]*?<OtherTasksPanel/);
   assert.match(appSource, /useState\(false\)/);
   assert.match(appSource, /useState<OtherTaskTab>\("backlog"\)/);
   assert.match(statusSource, /OTHER_TASK_TABS = \[[\s\S]*?\.\.\.SECONDARY_STATUSES,[\s\S]*?"archived"/);
@@ -96,7 +98,7 @@ test("panel cards reuse TaskCard and the existing ranked board drop path", () =>
 });
 
 test("global creation defaults to todo while per-column creation keeps the chosen status", () => {
-  assert.equal(appSource.match(/setEditor\(\{ task: null, status: "todo" \}\)/g)?.length, 2);
+  assert.equal(appSource.match(/setEditor\(\{ task: null, status: "todo" \}\)/g)?.length, 3);
   assert.doesNotMatch(appSource, /setEditor\(\{ task: null, status: "backlog" \}\)/);
   assert.match(appSource, /onCreate=\{\(initialStatus\) => setEditor\(\{ task: null, status: initialStatus \}\)\}/);
 });

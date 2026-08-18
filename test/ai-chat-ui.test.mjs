@@ -151,7 +151,9 @@ test("AI chat API uses the stable local contract and never sends cwd or hidden p
   assert.match(apiSource, /\/api\/local\/ai\/threads/);
   assert.match(apiSource, /\/turns/);
   assert.match(apiSource, /\/interrupt/);
-  assert.match(apiSource, /resolveTaskboardUrl\(`\/api\/local\/ai\/threads\//);
+  assert.match(apiSource, /subscribeTaskboardEvents\(\{[\s\S]*?path: `\/api\/local\/ai\/threads\//);
+  assert.match(apiSource, /function addSessionAuthorization\(headers: Headers, targetUrl: string\)[\s\S]*?new URL\(targetUrl\)\.origin === new URL\(session\.origin\)\.origin[\s\S]*?headers\.set\("Authorization", `Bearer \$\{session\.token\}`\)/);
+  assert.match(apiSource, /fetchTaskboard\(options\.path,[\s\S]*?headers: \{ Accept: "text\/event-stream" \}/);
   assert.doesNotMatch(apiSource, /hiddenPrompt|workspacePath:\s*input|argv|cwd/);
 });
 

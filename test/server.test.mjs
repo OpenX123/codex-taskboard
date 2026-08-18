@@ -1031,7 +1031,13 @@ test("task thread migration excludes comment-only aggregate entries", async () =
   const taskThreads = runningApps.at(-1).app.database.database.prepare(`
     SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_threads'
   `).get();
-  assert.equal(taskThreads, undefined);
+  assert.ok(taskThreads);
+  assert.deepEqual(
+    runningApps.at(-1).app.database.database.prepare(`
+      SELECT thread_id FROM task_threads WHERE task_id = ? ORDER BY thread_id
+    `).all("aggregate-task").map((row) => row.thread_id),
+    ["thread-comment-only", "thread-subject"],
+  );
   const comments = await request(baseUrl, "/api/tasks/aggregate-task/comments");
   assert.equal(comments.body.comments[0].threadId, "thread-comment-only");
 });
@@ -1089,24 +1095,13 @@ test("device workspaces come from this machine's Codex project roots", async () 
   });
 });
 
-test("accepts private LAN requests and rejects public Host and Origin headers", async () => {
-  const baseUrl = await startServer(undefined, { host: "0.0.0.0" });
+test("loopback server rejects public Host and Origin headers", async () => {
+  const baseUrl = await startServer();
 
   const codexOriginResult = await request(baseUrl, "/health", {
     headers: { origin: "app://-" },
   });
   assert.equal(codexOriginResult.response.status, 200);
-
-  const lanHostResult = await requestWithHost(baseUrl, "192.168.1.24:47823");
-  assert.equal(lanHostResult.status, 200);
-
-  const lanOriginResult = await request(baseUrl, "/health", {
-    headers: { origin: "http://192.168.1.24:47823" },
-  });
-  assert.equal(lanOriginResult.response.status, 200);
-
-  const localHostnameResult = await requestWithHost(baseUrl, "taskboard.local:47823");
-  assert.equal(localHostnameResult.status, 200);
 
   const hostResult = await requestWithHost(baseUrl, "taskboard.example.com");
   assert.equal(hostResult.status, 403);
@@ -1562,7 +1557,7 @@ test("all task statuses are accepted, filtered, and listed in workflow order", a
   const listResult = await request(baseUrl, "/api/tasks");
   assert.deepEqual(
     listResult.body.tasks.map((task) => task.status),
-    ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "canceled"],
+    ["backlog", "todo", "in_progress", "blocked", "in_review", "done", "canceled"],
   );
 
   for (const status of ["in_review", "blocked", "canceled"]) {
@@ -2075,13 +2070,9 @@ test("request boundaries reject unknown fields and invalid values", async () => 
   assert.equal(invalidWorktree.body.error.code, "INVALID_FIELD");
 });
 
-test("task changes from one LAN client are broadcast to another client", async () => {
-  const baseUrl = await startServer(undefined, { host: "0.0.0.0" });
-  const lanHeaders = {
-    host: "192.168.1.24:47823",
-    origin: "http://192.168.1.24:47823",
-  };
-  const eventResponse = await fetch(`${baseUrl}/api/events`, { headers: lanHeaders });
+test("task changes from one loopback client are broadcast to another client", async () => {
+  const baseUrl = await startServer();
+  const eventResponse = await fetch(`${baseUrl}/api/events`);
   assert.equal(eventResponse.status, 200);
   const reader = eventResponse.body.getReader();
   const decoder = new TextDecoder();
@@ -2089,7 +2080,6 @@ test("task changes from one LAN client are broadcast to another client", async (
 
   const createResult = await request(baseUrl, "/api/tasks", {
     method: "POST",
-    headers: lanHeaders,
     body: { title: "Broadcast me" },
   });
   assert.equal(createResult.response.status, 201);
@@ -2106,9 +2096,7 @@ test("task changes from one LAN client are broadcast to another client", async (
   assert.equal(event.type, "task.created");
   assert.equal(event.task.id, createResult.body.task.id);
 
-  const listResult = await request(baseUrl, "/api/tasks?projectId=local", {
-    headers: lanHeaders,
-  });
+  const listResult = await request(baseUrl, "/api/tasks?projectId=local");
   assert.equal(listResult.response.status, 200);
   assert.equal(listResult.body.tasks.some((task) => task.id === createResult.body.task.id), true);
   await reader.cancel();

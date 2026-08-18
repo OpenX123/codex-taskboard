@@ -78,12 +78,6 @@ function memoryConfigStore(overrides = {}) {
   };
 }
 
-function firstLanAddress() {
-  return Object.values(os.networkInterfaces())
-    .flat()
-    .find((entry) => entry?.family === "IPv4" && !entry.internal)?.address ?? null;
-}
-
 test("cloud config persists Basic Auth credentials and device mappings in a mode-0600 file", async () => {
   const { createCloudConfigStore } = await importCloudConfig();
   const configPath = await temporaryConfigPath("companion.json");
@@ -270,6 +264,7 @@ test("cloud companion blocks project moves for issue-linked local AI chats", asy
   let upstreamCalls = 0;
   const app = createTaskboardServer({
     dataDirectory: directory,
+    legacyCloudEnabled: true,
     cloudConfigStore: memoryConfigStore(),
     remoteFetch: async () => {
       upstreamCalls += 1;
@@ -618,6 +613,7 @@ test("configured server proxies business APIs without touching local rows and ad
   const upstreamCalls = [];
   const app = createTaskboardServer({
     dataDirectory: directory,
+    legacyCloudEnabled: true,
     cloudConfigPath: configPath,
     remoteFetch: async (url, init) => {
       upstreamCalls.push({ url: url.toString(), init });
@@ -650,12 +646,43 @@ test("configured server proxies business APIs without touching local rows and ad
   }
 });
 
-test("cloud mode exposes machine capabilities only to loopback while local mode keeps LAN access", async (t) => {
-  const lanAddress = firstLanAddress();
-  if (!lanAddress) {
-    t.skip("No non-loopback IPv4 interface is available");
-    return;
+test("formal beta server ignores legacy cloud configuration and rejects cloud control", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "taskboard-cloud-disabled-"));
+  temporaryDirectories.push(directory);
+  const configPath = path.join(directory, "companion.json");
+  const { createCloudConfigStore } = await importCloudConfig();
+  await createCloudConfigStore({ configPath }).configure({
+    remoteUrl: "https://tasks.example.test",
+    actorName: "Alice",
+    sharedKey: "legacy-shared-key",
+  });
+  let upstreamCalls = 0;
+  const app = createTaskboardServer({
+    dataDirectory: directory,
+    cloudConfigPath: configPath,
+    remoteFetch: async () => {
+      upstreamCalls += 1;
+      return jsonResponse({ projects: [] });
+    },
+  });
+  const address = await app.listen({ port: 0 });
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const metadata = await fetch(`${baseUrl}/api/meta`).then((response) => response.json());
+    assert.equal(Object.hasOwn(metadata, "mode"), false);
+    assert.equal(Object.hasOwn(metadata, "realtime"), false);
+    const cloudControl = await fetch(`${baseUrl}/api/local/cloud-session`);
+    assert.equal(cloudControl.status, 404);
+    assert.equal((await cloudControl.json()).error.code, "CLOUD_NOT_AVAILABLE_IN_BETA");
+    const projects = await fetch(`${baseUrl}/api/projects`).then((response) => response.json());
+    assert.equal(Array.isArray(projects.projects), true);
+    assert.equal(upstreamCalls, 0);
+  } finally {
+    await app.close();
   }
+});
+
+test("cloud mode cannot widen the formal server beyond loopback", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "taskboard-cloud-lan-"));
   temporaryDirectories.push(directory);
   const configPath = path.join(directory, "companion.json");
@@ -669,114 +696,57 @@ test("cloud mode exposes machine capabilities only to loopback while local mode 
   let upstreamCalls = 0;
   const app = createTaskboardServer({
     dataDirectory: directory,
+    legacyCloudEnabled: true,
     cloudConfigPath: configPath,
     remoteFetch: async () => {
       upstreamCalls += 1;
       return jsonResponse({ projects: [] });
     },
   });
-  const address = await app.listen({ host: "0.0.0.0", port: 0 });
-  const lanBaseUrl = `http://${lanAddress}:${address.port}`;
-
   try {
-    for (const pathname of [
-      "/api/meta",
-      "/api/device-workspaces",
-      "/api/workflow-capabilities",
-      "/api/projects/portfolio/development-contexts",
-    ]) {
-      const response = await fetch(`${lanBaseUrl}${pathname}`);
-      assert.equal(response.status, 403, pathname);
-      assert.equal((await response.json()).error.code, "LOCAL_ONLY", pathname);
-    }
-    const projectResponse = await fetch(`${lanBaseUrl}/api/projects`);
-    assert.equal(projectResponse.status, 403);
-    assert.equal((await projectResponse.json()).error.code, "LOCAL_ONLY");
-    const taskResponse = await fetch(`${lanBaseUrl}/api/tasks`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ projectId: "portfolio", title: "Must not proxy" }),
-    });
-    assert.equal(taskResponse.status, 403);
-    assert.equal((await taskResponse.json()).error.code, "LOCAL_ONLY");
+    await assert.rejects(
+      app.listen({ host: "0.0.0.0", port: 0 }),
+      /must bind to 127\.0\.0\.1/,
+    );
     assert.equal(upstreamCalls, 0);
-
-    await store.clearCloud();
-    const localResponse = await fetch(`${lanBaseUrl}/api/device-workspaces`);
-    assert.equal(localResponse.status, 200);
-    const localProjects = await fetch(`${lanBaseUrl}/api/projects`);
-    assert.equal(localProjects.status, 200);
   } finally {
     await app.close();
   }
 });
 
-test("taskctl cloud login reads the shared key privately and sends it to the local companion", async () => {
-  const fetchCalls = [];
+test("taskctl cloud commands fail closed in the 2.0 beta without reading secrets or making requests", async () => {
+  let fetchCalls = 0;
   let secretReads = 0;
-  let execCalled = false;
-  const result = await runCli(
-    [
-      "cloud",
-      "login",
-      "--url",
-      "https://tasks.example.test/",
-      "--actor-name",
-      "Alice",
-    ],
-    {
-      execFile: async () => {
-        execCalled = true;
-        assert.fail("Basic Auth login must not run cloudflared");
-      },
-      readSecret: async () => {
-        secretReads += 1;
-        return "two-person-shared-key";
-      },
-      fetch: async (url, init) => {
-        fetchCalls.push({ url: url.toString(), init });
-        return jsonResponse({
-          mode: "cloud",
-          remoteUrl: "https://tasks.example.test",
-          actorName: "Alice",
-          authenticated: true,
-        });
-      },
+  const overrides = {
+    readSecret: async () => {
+      secretReads += 1;
+      return "must-not-be-read";
     },
-  );
-
-  assert.equal(result.exitCode, 0);
-  assert.equal(secretReads, 1);
-  assert.equal(execCalled, false);
-  assert.equal(fetchCalls.length, 1);
-  assert.equal(fetchCalls[0].url, "http://127.0.0.1:47823/api/local/cloud-session");
-  assert.equal(fetchCalls[0].init.method, "PUT");
-  assert.deepEqual(JSON.parse(fetchCalls[0].init.body), {
-    remoteUrl: "https://tasks.example.test",
-    actorName: "Alice",
-    sharedKey: "two-person-shared-key",
-  });
-  assert.equal(result.stdout.text().includes("two-person-shared-key"), false);
-  assert.equal(result.stderr.text().includes("two-person-shared-key"), false);
+    fetch: async () => {
+      fetchCalls += 1;
+      return jsonResponse({});
+    },
+  };
+  const commands = [
+    ["cloud", "login", "--url", "https://tasks.example.test", "--actor-name", "Alice"],
+    ["cloud", "status"],
+    ["cloud", "logout"],
+  ];
+  for (const command of commands) {
+    const result = await runCli(command, overrides);
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.stderr.json().error.code, "CLOUD_NOT_AVAILABLE_IN_BETA");
+  }
+  assert.equal(secretReads, 0);
+  assert.equal(fetchCalls, 0);
 });
 
-test("taskctl cloud status, logout, and project map use local companion endpoints", async () => {
+test("taskctl project map remains an explicit legacy local companion operation", async () => {
   const calls = [];
   const workspaceRoot = path.resolve("/work");
   const portfolioPath = path.join(workspaceRoot, "portfolio");
   const fetchImplementation = async (url, init) => {
     calls.push({ url: url.toString(), init });
-    if (url.pathname === "/api/local/cloud-session" && init.method === "GET") {
-      return jsonResponse({
-        mode: "cloud",
-        remoteUrl: "https://tasks.example.test",
-        actorName: "Alice",
-        authenticated: true,
-      });
-    }
-    if (url.pathname === "/api/local/cloud-session" && init.method === "DELETE") {
-      return jsonResponse({ mode: "local", authenticated: false });
-    }
     if (url.pathname === "/api/local/project-mappings/portfolio" && init.method === "PUT") {
       return jsonResponse({
         projectId: "portfolio",
@@ -790,34 +760,24 @@ test("taskctl cloud status, logout, and project map use local companion endpoint
     CODEX_TASKBOARD_COMPANION_URL: "http://127.0.0.1:49000",
   };
   assert.equal((await runCli(
-    ["cloud", "status"],
-    { fetch: fetchImplementation, env: companionEnv },
-  )).exitCode, 0);
-  assert.equal((await runCli(
-    ["cloud", "logout"],
-    { fetch: fetchImplementation, env: companionEnv },
-  )).exitCode, 0);
-  assert.equal((await runCli(
     ["project", "map", "portfolio", "--workspace-path", "./portfolio"],
     { fetch: fetchImplementation, cwd: workspaceRoot, env: companionEnv },
   )).exitCode, 0);
 
   assert.deepEqual(calls.map(({ url, init }) => [url, init.method]), [
-    ["http://127.0.0.1:49000/api/local/cloud-session", "GET"],
-    ["http://127.0.0.1:49000/api/local/cloud-session", "DELETE"],
     ["http://127.0.0.1:49000/api/local/project-mappings/portfolio", "PUT"],
   ]);
-  assert.deepEqual(JSON.parse(calls[2].init.body), {
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
     workspacePath: portfolioPath,
   });
 });
 
-test("taskctl companion-control commands use the tokenized launcher runtime endpoint", async () => {
+test("taskctl companion-control commands use an explicitly requested legacy runtime endpoint without bearer auth", async () => {
   const calls = [];
-  const runtimeFile = "C:\\Users\\admin\\AppData\\Roaming\\Codex Taskboard\\launcher-runtime.json";
+  const runtimeFile = "/tmp/Codex Taskboard/launcher-runtime.json";
   const instanceToken = "7a6f8d37-78ce-46c9-87a8-08e10db88da2";
   const overrides = {
-    env: { CODEX_TASKBOARD_RUNTIME_FILE: runtimeFile },
+    env: {},
     readFile: async (filePath) => {
       assert.equal(filePath, runtimeFile);
       return JSON.stringify({
@@ -837,39 +797,26 @@ test("taskctl companion-control commands use the tokenized launcher runtime endp
     },
   };
 
-  assert.equal((await runCli(["cloud", "status"], overrides)).exitCode, 0);
   assert.equal((await runCli(
-    ["project", "map", "portfolio", "--workspace-path", "./portfolio"],
+    ["project", "map", "portfolio", "--workspace-path", "./portfolio", "--runtime-file", runtimeFile],
     { ...overrides, cwd: "/work" },
   )).exitCode, 0);
   assert.deepEqual(calls, [
-    [`http://127.0.0.1:51987/${instanceToken}/api/local/cloud-session`, "GET"],
     [`http://127.0.0.1:51987/${instanceToken}/api/local/project-mappings/portfolio`, "PUT"],
   ]);
 });
 
-test("taskctl accepts only loopback companion origins and supports the legacy loopback URL", async () => {
-  let requestedUrl;
+test("disabled cloud commands do not resolve or contact configured companion origins", async () => {
+  let fetchCalled = false;
   const legacy = await runCli(["cloud", "status"], {
     env: { CODEX_TASKBOARD_URL: "http://localhost:49100/" },
-    fetch: async (url) => {
-      requestedUrl = url.toString();
-      return jsonResponse({ mode: "local", authenticated: false });
-    },
-  });
-  assert.equal(legacy.exitCode, 0);
-  assert.equal(requestedUrl, "http://localhost:49100/api/local/cloud-session");
-
-  let fetchCalled = false;
-  const rejected = await runCli(["cloud", "status"], {
-    env: { CODEX_TASKBOARD_COMPANION_URL: "https://tasks.example.test" },
     fetch: async () => {
       fetchCalled = true;
       return jsonResponse({});
     },
   });
-  assert.equal(rejected.exitCode, 2);
-  assert.equal(rejected.stderr.json().error.code, "USAGE_ERROR");
+  assert.equal(legacy.exitCode, 2);
+  assert.equal(legacy.stderr.json().error.code, "CLOUD_NOT_AVAILABLE_IN_BETA");
   assert.equal(fetchCalled, false);
 });
 
@@ -890,26 +837,39 @@ test("taskctl uses an explicit companion URL for ordinary commands before the le
   assert.equal(requestedUrl, "http://127.0.0.1:49200/api/projects");
 });
 
-test("without cloud configuration taskctl keeps using the local companion", async () => {
+test("without legacy overrides taskctl uses the authenticated v1 companion descriptor", async () => {
   let requestedUrl;
+  let requestInit;
   let execCalled = false;
+  const descriptor = {
+    schemaVersion: 2,
+    pid: 1234,
+    origin: "http://127.0.0.1:55123",
+    token: "owner-token-cloud-test-123456",
+    serviceVersion: "2.0.0-beta.1",
+    protocolMin: 1,
+    protocolMax: 1,
+    startedAt: "2026-08-15T00:00:00.000Z",
+  };
   const result = await runCli(["project", "list"], {
-    env: { CODEX_THREAD_ID: "thread-local" },
+    env: { CODEX_TASKBOARD_DESCRIPTOR_PATH: "/tmp/runtime-descriptor.json" },
+    readRuntimeDescriptor: async () => descriptor,
     execFile: async () => {
       execCalled = true;
       assert.fail("cloud helper should not run for local commands");
     },
-    fetch: async (url) => {
+    fetch: async (url, init) => {
       requestedUrl = url.toString();
-      return jsonResponse({ projects: [{ id: "local", name: "Local" }] });
+      requestInit = init;
+      return jsonResponse([{ id: "local", name: "Local" }]);
     },
   });
 
   assert.equal(result.exitCode, 0);
-  assert.equal(requestedUrl, "http://127.0.0.1:47823/api/projects");
+  assert.equal(requestedUrl, `${descriptor.origin}/v1/projects`);
+  assert.equal(requestInit.headers.authorization, `Bearer ${descriptor.token}`);
+  assert.equal(requestInit.headers["x-taskboard-protocol"], "1");
+  assert.equal(requestInit.redirect, "manual");
   assert.equal(execCalled, false);
-  assert.deepEqual(result.stdout.json(), {
-    projects: [{ id: "local", name: "Local" }],
-    schemaVersion: 2,
-  });
+  assert.deepEqual(result.stdout.json(), [{ id: "local", name: "Local" }]);
 });

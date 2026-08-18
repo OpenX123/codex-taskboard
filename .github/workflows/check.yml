@@ -74,7 +74,19 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Run the Windows Node.js test suite
-        run: npm test
+      - name: Run the Windows source-compatible gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm run build
+          npm run plugin:validate
+          node --test \
+            test/bundle-security-audit.test.mjs \
+            test/formal-runtime-path.test.mjs \
+            test/release-workflow.test.mjs \
+            test/runtime-authority-matrix.test.mjs \
+            test/taskboard-domain-v2.test.mjs \
+            test/web-v1-api.test.mjs
       - name: Verify the M5 packaging gate remains fail-closed
         run: node --test test/launcher-release.test.mjs

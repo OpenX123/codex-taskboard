@@ -17,6 +17,7 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { resolvePersistedAttachmentUrl } from "../api";
 import { useTaskboardI18n } from "../i18n";
+import { AuthenticatedImage } from "./AuthenticatedImage";
 
 interface MarkdownAstNode {
   type: string;
@@ -488,6 +489,9 @@ export function MarkdownDocument({
               rel="noreferrer"
               onClick={(event) => onLinkClick?.(event, href)}
             />
+          ),
+          img: ({ node: _node, src, ...props }) => (
+            src ? <AuthenticatedImage {...props} src={src} /> : null
           ),
           pre: MarkdownPre,
         }}

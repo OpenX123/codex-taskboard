@@ -17,18 +17,21 @@ const styles = await readFile(new URL("../web/src/components/workflow.css", impo
 const globalStyles = await readFile(new URL("../web/src/styles.css", import.meta.url), "utf8");
 
 test("the taskboard defaults to issues and exposes the current project views", () => {
-  assert.match(appSource, /type BoardView = "dashboard" \| "issues" \| "list" \| "gantt" \| "workflow"/);
+  assert.match(appSource, /type BoardView = "issues" \| "activity" \| "dashboard" \| "list" \| "gantt" \| "workflow"/);
   assert.match(
     appSource,
-    /function readProjectBoardView\(projectId: string\): BoardView \{\s*const view = [^;]+;\s*return [\s\S]*?\? view\s*: "issues";\s*\}/,
+    /function readProjectBoardView\(projectId: string\): BoardView \{[\s\S]*?if \(view === "issues" \|\| view === "activity"\) return view;[\s\S]*?return "issues";\s*\}/,
   );
   assert.match(appSource, /useState<BoardView>\(\(\) => readProjectBoardView\(initialProjectId\)\)/);
-  assert.match(appSource, />\s*\{text\("仪表盘", "Dashboard"\)\}\s*<\/button>/);
-  assert.match(appSource, />\s*\{text\("议题看板", "Issue board"\)\}\s*<\/button>/);
-  assert.match(appSource, />\s*\{text\("列表视图", "List"\)\}\s*<\/button>/);
-  assert.match(appSource, />\s*\{text\("甘特图", "Gantt"\)\}\s*<\/button>/);
+  assert.match(appSource, />\s*\{text\("任务看板", "Task board"\)\}\s*<\/button>/);
+  assert.match(appSource, />\s*\{text\("Agent 动态", "Agent activity"\)\}\s*<\/button>/);
   assert.match(appSource, /aria-pressed=\{boardView === "issues"\}/);
   assert.match(appSource, /onClick=\{\(\) => selectBoardView\("issues"\)\}/);
+  assert.match(appSource, /aria-pressed=\{boardView === "activity"\}/);
+  assert.match(appSource, /onClick=\{\(\) => selectBoardView\("activity"\)\}/);
+  assert.match(appSource, /const SHOW_LEGACY_BOARD_VIEWS = false/);
+  assert.match(appSource, /SHOW_LEGACY_BOARD_VIEWS && \([\s\S]*?>\s*\{text\("仪表盘", "Dashboard"\)\}\s*<\/button>/);
+  assert.match(appSource, /SHOW_LEGACY_BOARD_VIEWS && \([\s\S]*?>\s*\{text\("列表视图", "List"\)\}/);
   assert.match(appSource, /const SHOW_WORKFLOW_BOARD_ENTRY = false/);
   assert.match(appSource, /SHOW_WORKFLOW_BOARD_ENTRY && \([\s\S]*?>\s*\{text\("节点模式", "Workflow"\)\}\s*<\/button>/);
   assert.match(appSource, /function changeProject[\s\S]*?setBoardView\(readProjectBoardView\(projectId\)\)/);
@@ -39,7 +42,9 @@ test("secondary views lazy-load while issue controls remain isolated", () => {
   assert.match(appSource, /lazy\(\(\) => import\("\.\/components\/WorkflowBoard"\)/);
   assert.match(appSource, /lazy\(\(\) => import\("\.\/components\/GanttView"\)/);
   assert.match(appSource, /\(boardView === "issues" \|\| boardView === "list" \|\| boardView === "gantt"\) && <div className="toolbar-tools">/);
-  assert.match(appSource, /boardView === "issues" && \([\s\S]*?className=\{`other-tasks-trigger/);
+  assert.match(appSource, /const SHOW_SECONDARY_TASKS_DRAWER = false/);
+  assert.match(appSource, /SHOW_SECONDARY_TASKS_DRAWER && boardView === "issues" && \([\s\S]*?className=\{`other-tasks-trigger/);
+  assert.match(appSource, /boardView === "activity" \? \([\s\S]*?<AgentActivityView/);
   assert.match(appSource, /boardView === "workflow" \? \([\s\S]*?<Suspense[\s\S]*?<WorkflowBoard/);
   assert.match(appSource, /projectId=\{selectedProject\?\.id \?\? GLOBAL_PROJECT_ID\}/);
   assert.match(appSource, /onWorkflowsChange=\{setWorkflowOptions\}/);

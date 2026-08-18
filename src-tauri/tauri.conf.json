@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Codex Taskboard",
-  "version": "1.0.5",
-  "identifier": "com.chuspeeism.codex-taskboard",
+  "version": "2.0.0-beta.1",
+  "identifier": "com.openx123.codex-taskboard",
   "app": {
     "windows": []
   },
@@ -10,9 +10,9 @@
     "active": true,
     "targets": ["app", "dmg"],
     "category": "Productivity",
-    "shortDescription": "在 Codex 客户端中打开本地任务面板",
+    "shortDescription": "跨项目查看 Codex 任务的本地桌面看板",
     "createUpdaterArtifacts": true,
-    "externalBin": ["binaries/node"],
+    "externalBin": ["binaries/node", "binaries/codex-taskboard-mcp", "binaries/taskboard"],
     "resources": {
       "resources/": ""
     },
@@ -25,9 +25,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIzOTE3QTI2OTdFNUNDOUQKUldTZHpPV1hKbnFSSStlc3dBblBhVzEydlRGR29seE5EeDhyUFR4NUZDT29kSHQ3MTFES2xuK0IK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJFRDM5MEVEMDhCRTQ0MkQKUldRdFJMNEk3WkRUdmoxd0pkZWNuOXJtdWUza0prQ01kZmc0alp2VmRQZEpFVjNSY1J0ell6NDIK",
       "endpoints": [
-        "https://github.com/chuspeeism/dashi-taskboard/releases/latest/download/latest.json"
+        "https://raw.githubusercontent.com/OpenX123/homebrew-tap/main/updater/codex-taskboard-beta.json"
       ]
     }
   }

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -57,39 +56,6 @@ if (args[0] === "debug") {
       await rm(directory, { recursive: true, force: true });
     },
   };
-}
-
-function privateLanAddress() {
-  return Object.values(os.networkInterfaces())
-    .flat()
-    .find((entry) => {
-      if (entry?.family !== "IPv4" || entry.internal) return false;
-      const [first, second] = entry.address.split(".").map(Number);
-      return first === 10
-        || (first === 172 && second >= 16 && second <= 31)
-        || (first === 192 && second === 168)
-        || (first === 169 && second === 254);
-    })?.address;
-}
-
-async function requestFrom(address, port, pathname) {
-  return new Promise((resolve, reject) => {
-    const outgoing = httpRequest({
-      host: address,
-      port,
-      path: pathname,
-      headers: { host: `${address}:${port}` },
-    }, (response) => {
-      const chunks = [];
-      response.on("data", (chunk) => chunks.push(chunk));
-      response.on("end", () => resolve({
-        status: response.statusCode,
-        body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
-      }));
-    });
-    outgoing.on("error", reject);
-    outgoing.end();
-  });
 }
 
 async function request(baseUrl, pathname, options = {}) {
@@ -320,25 +286,17 @@ test("thread management, interrupt and query contracts stay narrow", async () =>
   }
 });
 
-test("local AI routes reject private-LAN clients while ordinary API routes remain available", async (context) => {
-  const address = privateLanAddress();
-  if (!address) {
-    context.skip("No private LAN interface is available");
-    return;
-  }
-  const fixture = await createServerFixture("0.0.0.0");
-  const port = fixture.app.server.address().port;
+test("the formal server rejects wildcard listeners before exposing local AI routes", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "taskboard-ai-loopback-"));
+  const app = createTaskboardServer({ dataDirectory: directory, runtimeDescriptorPath: false });
   try {
-    const projects = await requestFrom(address, port, "/api/projects");
-    assert.equal(projects.status, 200);
-    const metadata = await requestFrom(address, port, "/api/meta");
-    assert.equal(metadata.status, 200);
-    assert.equal(metadata.body.capabilities.localAiChat, false);
-    const ai = await requestFrom(address, port, "/api/local/ai/threads");
-    assert.equal(ai.status, 403);
-    assert.equal(ai.body.error.code, "LOCAL_AI_LOOPBACK_REQUIRED");
+    await assert.rejects(
+      app.listen({ host: "0.0.0.0", port: 0 }),
+      /must bind to 127\.0\.0\.1/,
+    );
   } finally {
-    await fixture.close();
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

@@ -6,11 +6,11 @@ import {
   createComment,
   deleteAttachment,
   deleteComment,
+  fetchTaskboard,
   listAttachments,
   listComments,
   listTaskActivities,
   markdownIncludesAttachment,
-  resolveTaskboardUrl,
   uploadAttachment,
   uploadCommentAttachment,
   updateComment,
@@ -29,7 +29,9 @@ import type {
   CodexThreadBinding,
   DevelopmentContext,
   DevelopmentScan,
+  Execution,
   IssueRelationType,
+  LogicalWorkspace,
   Recurrence,
   Task,
   TaskChangeActivity,
@@ -37,6 +39,7 @@ import type {
   TaskPriority,
   TaskRelationSummary,
   TaskStatus,
+  WorkspaceBinding,
 } from "../types";
 import {
   CODEX_AGENT_ACTOR,
@@ -75,11 +78,21 @@ import { postEmbeddedHostMessage } from "../embeddedHost.mjs";
 import copyIdIcon from "../assets/figma-taskboard/copy-id.svg";
 import copyLinkIcon from "../assets/figma-taskboard/copy-link.svg";
 import { MarkdownDocument } from "./MarkdownDocument";
+import { TaskExecutionHistory } from "./TaskExecutionHistory";
+import {
+  TaskWorkspaceMapping,
+  type WorkspaceBindingSaveRequest,
+} from "./TaskWorkspaceMapping";
 
 type TaskDetailError = string | readonly [string, string];
 
 interface TaskDetailProps {
   task: Task;
+  executions: Execution[];
+  workspaces: LogicalWorkspace[];
+  workspaceBindings: WorkspaceBinding[];
+  runtimeDeviceId?: string;
+  runtimeHostId?: string;
   tasks: Task[];
   currentUser: ActorIdentity;
   availableLabels: string[];
@@ -106,6 +119,7 @@ interface TaskDetailProps {
   onOpenInThread: (task: Task) => void;
   onCopy: (text: string, announcement: string) => void;
   openingThread: boolean;
+  onSaveWorkspaceBinding: (request: WorkspaceBindingSaveRequest) => Promise<WorkspaceBinding>;
   onError: (message: TaskDetailError | null) => void;
 }
 
@@ -170,7 +184,7 @@ async function downloadAttachmentFile(attachment: Attachment) {
     return;
   }
 
-  const response = await fetch(resolveTaskboardUrl(attachmentDownloadUrl(attachment)));
+  const response = await fetchTaskboard(attachmentDownloadUrl(attachment));
   if (!response.ok) {
     throw new ApiError(response.status, await response.json().catch(() => ({})));
   }
@@ -382,6 +396,11 @@ function ConversationLink({
 
 export function TaskDetail({
   task,
+  executions,
+  workspaces,
+  workspaceBindings,
+  runtimeDeviceId,
+  runtimeHostId,
   tasks,
   currentUser,
   availableLabels,
@@ -400,6 +419,7 @@ export function TaskDetail({
   onOpenInThread,
   onCopy,
   openingThread,
+  onSaveWorkspaceBinding,
   onError,
 }: TaskDetailProps) {
   const { language, locale, text } = useTaskboardI18n();
@@ -1521,6 +1541,14 @@ export function TaskDetail({
                 <span className="detail-copy-action-label">{text("复制链接", "Copy link")}</span>
               </button>
             </div>
+            <TaskWorkspaceMapping
+              workspaces={workspaces}
+              bindings={workspaceBindings}
+              deviceId={runtimeDeviceId}
+              hostId={runtimeHostId}
+              onSave={onSaveWorkspaceBinding}
+            />
+            <TaskExecutionHistory executions={executions} workspaces={workspaces} />
             <h2>{text("属性", "Properties")}</h2>
             <div className="detail-property-row">
               <span className="detail-property-label">{text("状态", "Status")}</span>

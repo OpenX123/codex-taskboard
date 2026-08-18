@@ -2,6 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import {
   lstat,
   mkdtemp,
@@ -15,6 +16,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { verifyUpdaterSignature } from "./verify-updater-signature.mjs";
+import { verifyPackagedHelperContract } from "./macos-helper-contract.mjs";
+import { auditBundledApplicationResources } from "./bundle-security-audit.mjs";
 
 const appPath = process.argv[2] ? path.resolve(process.argv[2]) : null;
 if (!appPath) throw new Error("Usage: preflight-macos-app.mjs <App.app>");
@@ -64,6 +67,30 @@ function verifyNode(targetApp) {
   ]);
 }
 
+function verifyHelpers(targetApp) {
+  const nodePath = path.join(targetApp, "Contents", "MacOS", "node");
+  const [mcpHelper, taskboardHelper] = verifyPackagedHelperContract(targetApp);
+  const report = JSON.parse(run(mcpHelper, ["--self-check"]).stdout);
+  if (
+    report.helper !== "node-adapter"
+    || realpathSync(report.node) !== realpathSync(nodePath)
+  ) {
+    throw new Error("MCP helper did not execute the App-bundled Node adapter");
+  }
+  if (!run(taskboardHelper, ["--help"]).stdout.includes("Usage: taskboard")) {
+    throw new Error("taskboard helper did not execute the bundled CLI");
+  }
+}
+
+function verifySignedHelpers(targetApp) {
+  for (const helperPath of verifyPackagedHelperContract(targetApp)) {
+    run("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", helperPath]);
+    if (!/flags=.*runtime/.test(signingDetails(helperPath))) {
+      throw new Error(`${path.basename(helperPath)} is missing the hardened runtime flag`);
+    }
+  }
+}
+
 async function manifest(root, relative = "") {
   const entries = [];
   for (const name of (await readdir(path.join(root, relative))).sort()) {
@@ -88,9 +115,12 @@ async function manifest(root, relative = "") {
   return entries;
 }
 
+await auditBundledApplicationResources(path.join(appPath, "Contents", "Resources", "app"));
 verifyNode(appPath);
+verifyHelpers(appPath);
 const launcherPath = path.join(appPath, "Contents", "MacOS", "codex-taskboard-launcher");
-for (const targetPath of [launcherPath, appPath]) {
+const helperPaths = verifyPackagedHelperContract(appPath);
+for (const targetPath of [...helperPaths, launcherPath, appPath]) {
   run("/usr/bin/codesign", [
     "--force",
     "--options", "runtime",
@@ -101,6 +131,8 @@ for (const targetPath of [launcherPath, appPath]) {
 }
 run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath]);
 verifyNode(appPath);
+verifySignedHelpers(appPath);
+verifyHelpers(appPath);
 
 const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "codex-taskboard-preflight."));
 let mountedDmg = null;
@@ -128,6 +160,8 @@ try {
   const extractedApp = path.join(extractedDirectory, path.basename(appPath));
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", extractedApp]);
   verifyNode(extractedApp);
+  verifySignedHelpers(extractedApp);
+  verifyHelpers(extractedApp);
 
   const dmgPath = path.join(temporaryRoot, "Codex.Taskboard.preflight.dmg");
   const dmgSource = path.join(temporaryRoot, "dmg-source");
@@ -150,6 +184,8 @@ try {
   const dmgApp = path.join(mountedDmg, path.basename(appPath));
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", dmgApp]);
   verifyNode(dmgApp);
+  verifySignedHelpers(dmgApp);
+  verifyHelpers(dmgApp);
 
   const expectedManifest = JSON.stringify(await manifest(appPath));
   if (JSON.stringify(await manifest(extractedApp)) !== expectedManifest) {

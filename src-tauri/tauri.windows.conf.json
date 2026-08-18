@@ -3,6 +3,7 @@
   "bundle": {
     "targets": ["nsis"],
     "createUpdaterArtifacts": false,
+    "externalBin": ["binaries/node"],
     "icon": ["icons/icon.png", "icons/icon.ico"],
     "windows": {
       "nsis": {

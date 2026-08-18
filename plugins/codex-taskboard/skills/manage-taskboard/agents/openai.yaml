@@ -1,0 +1,12 @@
+interface:
+  display_name: "Manage Taskboard"
+  short_description: "Manage durable Taskboard work safely from Codex"
+  default_prompt: "Use $manage-taskboard to show my active tasks and help me choose the next approved item."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "codex-taskboard"
+      description: "Read and update the local Codex Taskboard through its authenticated protocol-1 API."
+      transport: "stdio"
+policy:
+  allow_implicit_invocation: true

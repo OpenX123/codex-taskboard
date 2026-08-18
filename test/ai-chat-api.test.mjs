@@ -150,35 +150,41 @@ test("aborted catalog requests preserve AbortError instead of reporting a servic
   }
 });
 
-test("thread event subscription listens only for public snapshot hints and closes cleanly", () => {
-  const PreviousEventSource = globalThis.EventSource;
-  const listeners = new Map();
+test("thread event subscription authenticates its stream, emits only public hints, and closes cleanly", async () => {
+  const previousFetch = globalThis.fetch;
   let openedUrl = "";
-  let closed = false;
-  globalThis.EventSource = class {
-    constructor(url) {
-      openedUrl = url;
-    }
-
-    addEventListener(type, listener) {
-      listeners.set(type, listener);
-    }
-
-    close() {
-      closed = true;
-    }
+  let requestSignal;
+  globalThis.fetch = async (url, init) => {
+    openedUrl = url.toString();
+    requestSignal = init.signal;
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode([
+          "event: ai.event",
+          "data: {}",
+          "",
+          "event: ignored.private",
+          "data: {}",
+          "",
+          "event: ai.run",
+          "data: {}",
+          "",
+        ].join("\n") + "\n"));
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } });
   };
 
   try {
     const hints = [];
     const unsubscribe = subscribeAiChatThread("thread / 1", (type) => hints.push(type));
+    for (let attempt = 0; attempt < 20 && hints.length < 2; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
     assert.equal(openedUrl, `${taskboardBase}api/local/ai/threads/thread%20%2F%201/events`);
-    listeners.get("ai.event")();
-    listeners.get("ai.run")();
     assert.deepEqual(hints, ["ai.event", "ai.run"]);
     unsubscribe();
-    assert.equal(closed, true);
+    assert.equal(requestSignal.aborted, true);
   } finally {
-    globalThis.EventSource = PreviousEventSource;
+    globalThis.fetch = previousFetch;
   }
 });

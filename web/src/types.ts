@@ -318,6 +318,98 @@ export interface TaskChangeActivity {
   createdAt: string;
 }
 
+export type RuntimeExecutionStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "interrupted"
+  | "unknown";
+
+export interface LogicalWorkspace {
+  id: string;
+  projectId: string;
+  name: string;
+  kind: "folder" | "worktree";
+  repoKey: string | null;
+  branch: string | null;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceBinding {
+  workspaceId: string;
+  deviceId: string;
+  /** Taskboard runtime host identity used in the local binding key. */
+  hostId: string;
+  /** Optional exact Codex project identity; distinct from the runtime host above. */
+  codexProjectId: string | null;
+  codexHostId: string | null;
+  absolutePath: string;
+  repoFingerprint: string | null;
+  version: number;
+  verifiedAt: string | null;
+  updatedAt: string;
+}
+
+export interface Execution {
+  id: string;
+  taskId: string;
+  workspaceId: string | null;
+  deviceId: string;
+  hostId: string;
+  source: "codex" | "codex-app-server" | "manual";
+  sourceInstanceId: string | null;
+  threadId: string | null;
+  runId: string | null;
+  status: RuntimeExecutionStatus;
+  detail: Record<string, unknown>;
+  version: number;
+  startedAt: string;
+  statusChangedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+export interface RuntimeSource {
+  id: string;
+  deviceId: string;
+  hostId: string;
+  kind: string;
+  status: string;
+  instanceId: string | null;
+  lastSeenAt: string | null;
+  updatedAt: string;
+}
+
+export interface RuntimeThreadLink {
+  id: string;
+  taskId: string;
+  executionId: string | null;
+  deviceId: string;
+  hostId: string;
+  provider: "codex";
+  threadId: string;
+  runId: string | null;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RuntimeSnapshot {
+  protocolVersion: 1;
+  instanceId: string;
+  deviceId: string;
+  hostId: string;
+  revision: number;
+  generatedAt: string;
+  sources: RuntimeSource[];
+  bindings: WorkspaceBinding[];
+  executions: Execution[];
+  threadLinks: RuntimeThreadLink[];
+}
+
 export interface Attachment {
   id: string;
   taskId: string;

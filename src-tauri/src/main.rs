@@ -1,5 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod companion;
+
+// Kept in-tree during the beta migration so the former injection launcher can
+// be audited or removed separately. `cfg(any())` guarantees that none of this
+// legacy path is compiled into the companion application.
+#[cfg(any())]
+mod legacy_launcher {
+
 #[cfg(target_os = "macos")]
 use dispatch2::{run_on_main, MainThreadBound};
 #[cfg(target_os = "macos")]
@@ -1393,7 +1401,7 @@ fn main() {
             let autostart_menu = autostart.clone();
             let autostart_confirmed = Arc::new(AtomicBool::new(autostart_enabled));
             TrayIconBuilder::new()
-                .icon(tauri::include_image!("icons/tray-codex.png"))
+                .icon(tauri::include_image!("icons/tray-taskboard.png"))
                 .icon_as_template(true)
                 .tooltip("Codex Taskboard")
                 .menu(&tray_menu)
@@ -1582,4 +1590,10 @@ fn main() {
         }
         _ => {}
     });
+}
+
+}
+
+fn main() {
+    companion::run();
 }

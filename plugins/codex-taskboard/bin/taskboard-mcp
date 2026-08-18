@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)
+ADAPTER="$SCRIPT_DIR/codex-taskboard-mcp.mjs"
+
+node_is_compatible() {
+  "$1" -e 'const [major,minor]=process.versions.node.split(".").map(Number);process.exit(major>22||(major===22&&minor>=5)?0:1)' >/dev/null 2>&1
+}
+
+if [ -n "${CODEX_TASKBOARD_NODE:-}" ]; then
+  if [ ! -x "$CODEX_TASKBOARD_NODE" ] || ! node_is_compatible "$CODEX_TASKBOARD_NODE"; then
+    echo "CODEX_TASKBOARD_NODE must point to an executable Node.js 22.5 or newer." >&2
+    exit 78
+  fi
+  exec "$CODEX_TASKBOARD_NODE" "$ADAPTER" "$@"
+fi
+
+for candidate in \
+  "/Applications/Codex Taskboard.app/Contents/MacOS/node" \
+  "${HOME:-}/Applications/Codex Taskboard.app/Contents/MacOS/node"
+do
+  if [ -x "$candidate" ] && node_is_compatible "$candidate"; then
+    exec "$candidate" "$ADAPTER" "$@"
+  fi
+done
+
+if command -v node >/dev/null 2>&1; then
+  SYSTEM_NODE=$(command -v node)
+  if node_is_compatible "$SYSTEM_NODE"; then
+    exec "$SYSTEM_NODE" "$ADAPTER" "$@"
+  fi
+fi
+
+echo "Codex Taskboard MCP requires the signed Desktop bundled Node or Node.js 22.5+. Run 'taskboard doctor' for the absolute signed-helper fallback." >&2
+exit 78

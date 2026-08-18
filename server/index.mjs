@@ -1,4 +1,3 @@
-import os from "node:os";
 import { pathToFileURL } from "node:url";
 
 import { createTaskboardServer, resolveHost, resolvePort } from "./app.mjs";
@@ -13,15 +12,6 @@ async function main() {
     : Number(process.env.CODEX_TASKBOARD_LISTEN_FD);
   const address = await app.listen({ host, port: resolvePort(), fd: listenFd });
   console.log(`Codex Taskboard listening on http://127.0.0.1:${address.port}`);
-  if (host === "0.0.0.0") {
-    const addresses = Object.values(os.networkInterfaces())
-      .flat()
-      .filter((entry) => entry?.family === "IPv4" && !entry.internal)
-      .map((entry) => entry.address);
-    for (const lanAddress of [...new Set(addresses)]) {
-      console.log(`Codex Taskboard available on LAN at http://${lanAddress}:${address.port}`);
-    }
-  }
 
   let closing = false;
   const close = async () => {

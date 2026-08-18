@@ -1,26 +1,21 @@
 # Code signing policy
 
-For official Windows releases after the application is approved: **Free code
-signing provided by [SignPath.io](https://signpath.io/), certificate by
-[SignPath Foundation](https://signpath.org/).** Current Windows
-continuous-integration artifacts remain unsigned until that approval.
+macOS beta releases are signed with the OpenX123 maintainer's Apple Developer
+ID identity, notarized by Apple, and stapled before publication. Windows
+continuous-integration artifacts remain unsigned and are not stable releases.
 
 ## Scope
 
-This policy applies to official Windows executables and installers published
-by the Codex Taskboard project. Development builds, pull-request artifacts,
-and local builds are not signed.
+This policy applies to official macOS applications, DMGs, updater archives,
+and future Windows installers published by the Codex Taskboard project.
+Development builds, pull-request artifacts, and local builds are not release
+artifacts.
 
 ## Team roles
 
-- Authors and committers: [@jadon7](https://github.com/jadon7) and
-  [@chuspeeism](https://github.com/chuspeeism).
-- Reviewers: [@jadon7](https://github.com/jadon7) and
-  [@chuspeeism](https://github.com/chuspeeism). Changes from other
-  contributors are reviewed through pull requests before merge.
-- Approver: repository owner
-  [@chuspeeism](https://github.com/chuspeeism). Every signing request requires
-  manual approval.
+- Maintainer and release approver: [@OpenX123](https://github.com/OpenX123).
+- Changes from other contributors are reviewed through pull requests before
+  merge. Every public signing request requires environment approval.
 
 ## Build and approval
 
@@ -33,6 +28,9 @@ and local builds are not signed.
 - Signing roles must use individual accounts with multi-factor authentication.
   Signing credentials must not be stored in the repository or workflow logs.
 - A signed artifact must be published without modification after signing.
+- macOS release verification must confirm Developer ID Team `9Y3KFUUCJG`,
+  hardened runtime, notarization tickets, updater signatures, and the fork's
+  own GitHub release URLs.
 
 ## Privacy
 

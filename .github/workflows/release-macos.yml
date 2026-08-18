@@ -101,17 +101,41 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RELEASE_TAGS"
           PACKAGE_VERSION="$PACKAGE_VERSION" RELEASE_TAGS="$RELEASE_TAGS" node <<'NODE'
           const fs = require("node:fs");
-          const current = process.env.PACKAGE_VERSION.split(".").map(Number);
+          const parse = (value) => {
+            const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(value);
+            if (!match) throw new Error(`Invalid semantic version: ${value}`);
+            return {
+              core: match.slice(1, 4).map(Number),
+              prerelease: match[4]?.split(".") ?? [],
+            };
+          };
           const compare = (left, right) => {
-            for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-              const difference = (left[index] ?? 0) - (right[index] ?? 0);
+            for (let index = 0; index < 3; index += 1) {
+              const difference = left.core[index] - right.core[index];
               if (difference !== 0) return difference;
+            }
+            if (left.prerelease.length === 0 || right.prerelease.length === 0) {
+              return left.prerelease.length === right.prerelease.length
+                ? 0
+                : left.prerelease.length === 0 ? 1 : -1;
+            }
+            for (let index = 0; index < Math.max(left.prerelease.length, right.prerelease.length); index += 1) {
+              const a = left.prerelease[index];
+              const b = right.prerelease[index];
+              if (a === undefined || b === undefined) return a === b ? 0 : a === undefined ? -1 : 1;
+              if (a === b) continue;
+              const aNumber = /^\d+$/.test(a);
+              const bNumber = /^\d+$/.test(b);
+              if (aNumber && bNumber) return Number(a) - Number(b);
+              if (aNumber !== bNumber) return aNumber ? -1 : 1;
+              return a.localeCompare(b, "en");
             }
             return 0;
           };
+          const current = parse(process.env.PACKAGE_VERSION);
           for (const tag of fs.readFileSync(process.env.RELEASE_TAGS, "utf8").split(/\r?\n/)) {
-            const match = /^(?:app-)?v(\d+(?:\.\d+)*)$/.exec(tag);
-            if (match && compare(match[1].split(".").map(Number), current) >= 0) {
+            const match = /^(?:app-)?v(.+)$/.exec(tag);
+            if (match && compare(parse(match[1]), current) >= 0) {
               console.error(`已有相同或更高版本的 Release：${tag}`);
               process.exit(1);
             }
@@ -127,6 +151,13 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Run release quality gates
+        run: |
+          set -euo pipefail
+          npm run check
+          npm run plugin:validate
+          cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 
       - name: Prepare universal app resources
         run: npm run app:prepare -- --target universal-apple-darwin
@@ -289,11 +320,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           RELEASE_ASSETS="$RUNNER_TEMP/release-assets"
+          PRERELEASE_ARGS=()
+          if [[ "$PACKAGE_VERSION" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
           gh release create "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --target "$GITHUB_SHA" \
             --draft \
+            "${PRERELEASE_ARGS[@]}" \
             --title "Codex Taskboard $RELEASE_TAG" \
             --generate-notes \
             "$RELEASE_ASSETS/Codex.Taskboard_${PACKAGE_VERSION}_macOS-universal.dmg" \
@@ -471,6 +507,110 @@ jobs:
             "$DRAFT_ASSETS" \
             "$RELEASE_TAG"
 
+      - name: Validate and stage Homebrew Cask before public release
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "HOMEBREW_TAP_TOKEN is required for the one-line install release gate." >&2
+            exit 1
+          fi
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          DMG_PATH="$RUNNER_TEMP/draft-release-assets/Codex.Taskboard_${PACKAGE_VERSION}_macOS-universal.dmg"
+          TAP_ROOT="$RUNNER_TEMP/homebrew-tap"
+          LOCAL_CASK="$RUNNER_TEMP/codex-taskboard-local.rb"
+          gh auth setup-git --hostname github.com
+          gh repo clone OpenX123/homebrew-tap "$TAP_ROOT"
+          TAP_ORIGIN="$(git -C "$TAP_ROOT" remote get-url origin)"
+          if [[ "$TAP_ORIGIN" != "https://github.com/OpenX123/homebrew-tap.git" ]]; then
+            echo "Unexpected Homebrew tap origin: $TAP_ORIGIN" >&2
+            exit 1
+          fi
+          git -C "$TAP_ROOT" ls-remote --exit-code origin HEAD >/dev/null
+          mkdir -p "$TAP_ROOT/Casks" "$TAP_ROOT/updater"
+          LOCAL_DMG_URL="$(node -e 'const {pathToFileURL}=require("node:url"); console.log(pathToFileURL(process.argv[1]).href)' "$DMG_PATH")"
+          node scripts/render-homebrew-cask.mjs \
+            "$DMG_PATH" \
+            "$LOCAL_CASK" \
+            "$LOCAL_DMG_URL"
+          node scripts/render-homebrew-cask.mjs \
+            "$DMG_PATH" \
+            "$TAP_ROOT/Casks/codex-taskboard.rb"
+          cp \
+            "$RUNNER_TEMP/draft-release-assets/latest.json" \
+            "$TAP_ROOT/updater/codex-taskboard-beta.json"
+          brew style "$LOCAL_CASK" "$TAP_ROOT/Casks/codex-taskboard.rb"
+
+          npm install --global @openai/codex@0.147.0
+          brew install --cask "$LOCAL_CASK"
+          taskboard --version
+          taskboard setup --json > "$RUNNER_TEMP/taskboard-setup-first.json"
+          jq -e '.ok == true and .restartRequired == true' "$RUNNER_TEMP/taskboard-setup-first.json" >/dev/null
+          taskboard doctor --json > "$RUNNER_TEMP/taskboard-doctor-first.json"
+          jq -e '.ok == true' "$RUNNER_TEMP/taskboard-doctor-first.json" >/dev/null
+
+          DATA_ROOT="$HOME/Library/Application Support/com.openx123.codex-taskboard"
+          mkdir -p "$DATA_ROOT"
+          SENTINEL="$DATA_ROOT/release-gate-sentinel"
+          printf '%s\n' "$GITHUB_SHA" > "$SENTINEL"
+          stop_installed_companion() {
+            APP_EXECUTABLE="/Applications/Codex Taskboard.app/Contents/MacOS/codex-taskboard-launcher"
+            APP_PIDS="$(/usr/bin/pgrep -f "$APP_EXECUTABLE" || true)"
+            if [[ -z "$APP_PIDS" ]]; then
+              echo "The installed Codex Taskboard companion is not running." >&2
+              return 1
+            fi
+            while IFS= read -r APP_PID; do
+              [[ -n "$APP_PID" ]] || continue
+              APP_COMMAND="$(/bin/ps -p "$APP_PID" -o command=)"
+              if [[ "$APP_COMMAND" != "$APP_EXECUTABLE" ]]; then
+                echo "Refusing to stop unexpected process $APP_PID: $APP_COMMAND" >&2
+                return 1
+              fi
+              /bin/kill -TERM "$APP_PID"
+              for _ in {1..40}; do
+                if ! /bin/kill -0 "$APP_PID" 2>/dev/null; then break; fi
+                sleep 0.25
+              done
+              if /bin/kill -0 "$APP_PID" 2>/dev/null; then
+                echo "Codex Taskboard companion $APP_PID did not stop cleanly." >&2
+                return 1
+              fi
+            done <<< "$APP_PIDS"
+            if [[ -e "$DATA_ROOT/runtime-descriptor.json" ]]; then
+              echo "Companion stopped without removing its runtime descriptor." >&2
+              return 1
+            fi
+          }
+          stop_installed_companion
+          brew uninstall --cask codex-taskboard
+          test -f "$SENTINEL"
+          brew install --cask "$LOCAL_CASK"
+          test "$(cat "$SENTINEL")" = "$GITHUB_SHA"
+          taskboard --version
+          taskboard setup --json > "$RUNNER_TEMP/taskboard-setup-reinstall.json"
+          jq -e '.ok == true and .restartRequired == true' "$RUNNER_TEMP/taskboard-setup-reinstall.json" >/dev/null
+          stop_installed_companion
+          brew uninstall --cask codex-taskboard
+
+          git -C "$TAP_ROOT" config user.name "OpenX123 Release Bot"
+          git -C "$TAP_ROOT" config user.email "actions@users.noreply.github.com"
+          git -C "$TAP_ROOT" add \
+            Casks/codex-taskboard.rb \
+            updater/codex-taskboard-beta.json
+          echo "TAP_ROOT=$TAP_ROOT" >> "$GITHUB_ENV"
+          echo "TAP_PREVIOUS_SHA=$(git -C "$TAP_ROOT" rev-parse HEAD)" >> "$GITHUB_ENV"
+          if git -C "$TAP_ROOT" diff --cached --quiet; then
+            echo "TAP_ROLLBACK_REQUIRED=false" >> "$GITHUB_ENV"
+          else
+            git -C "$TAP_ROOT" commit -m "codex-taskboard ${PACKAGE_VERSION}"
+            CASK_COMMIT="$(git -C "$TAP_ROOT" rev-parse HEAD)"
+            git -C "$TAP_ROOT" push origin "$CASK_COMMIT:refs/heads/main"
+            echo "TAP_CASK_COMMIT=$CASK_COMMIT" >> "$GITHUB_ENV"
+            echo "TAP_ROLLBACK_REQUIRED=true" >> "$GITHUB_ENV"
+          fi
+
       - name: Publish verified Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -530,6 +670,18 @@ jobs:
             --method PATCH \
             -F draft=false \
             "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" >/dev/null
+          echo "RELEASE_PUBLISHED=true" >> "$GITHUB_ENV"
+
+      - name: Compensate Homebrew tap if Release publication fails
+        if: (failure() || cancelled()) && env.TAP_ROLLBACK_REQUIRED == 'true' && env.RELEASE_PUBLISHED != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git -C "$TAP_ROOT" fetch origin main
+          git -C "$TAP_ROOT" checkout -B release-rollback origin/main
+          git -C "$TAP_ROOT" revert --no-edit "$TAP_CASK_COMMIT"
+          git -C "$TAP_ROOT" push origin HEAD:main
 
       - name: Verify final immutable Release and assets
         env:

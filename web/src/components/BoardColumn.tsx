@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { DragEvent } from "react";
-import type { ActorIdentity, Task, TaskDraft, TaskStatus } from "../types";
+import type { ActorIdentity, Execution, Task, TaskDraft, TaskStatus } from "../types";
 import { taskStatusLabel, useTaskboardI18n } from "../i18n";
 import type { TaskCardPresentation, TaskConversationItem } from "../taskConversations";
 import { TaskCard } from "./TaskCard";
@@ -67,6 +67,7 @@ interface BoardColumnProps {
   status: TaskStatus;
   tasks: Task[];
   presentations: Record<string, TaskCardPresentation>;
+  runtimes?: Record<string, Execution | undefined>;
   now: number;
   emptyMessage: string;
   isDropTarget: boolean;
@@ -96,6 +97,7 @@ export function BoardColumn({
   status,
   tasks,
   presentations,
+  runtimes = {},
   now,
   emptyMessage,
   isDropTarget,
@@ -216,6 +218,7 @@ export function BoardColumn({
               key={task.id}
               task={task}
               presentation={presentations[task.id]}
+              runtime={runtimes[task.id]}
               now={now}
               isDragging={draggedTaskId === task.id}
               dragShift={dragShift}

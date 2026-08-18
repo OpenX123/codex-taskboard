@@ -50,6 +50,41 @@ interface ApiErrorBody {
   };
 }
 
+type V1Project = Omit<Project, "workspacePath"> & { workspacePath?: never };
+type V1Task = Omit<
+  Task,
+  "threadId" | "threadBinding" | "legacyLocalThreadId" | "developmentContext" | "conversationRefs"
+>;
+type V1Comment = Omit<Comment, "threadId" | "threadBinding" | "legacyLocalThreadId">;
+
+function projectFromV1(project: V1Project): Project {
+  return { ...project, workspacePath: null };
+}
+
+function taskFromV1(task: V1Task): Task {
+  return {
+    ...task,
+    threadId: null,
+    threadBinding: null,
+    legacyLocalThreadId: null,
+    developmentContext: null,
+    conversationRefs: [],
+  };
+}
+
+function commentFromV1(comment: V1Comment): Comment {
+  return {
+    ...comment,
+    threadId: null,
+    threadBinding: null,
+    legacyLocalThreadId: null,
+  };
+}
+
+function idempotencyKey(scope: string): string {
+  return `${scope}:${globalThis.crypto.randomUUID()}`;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -64,8 +99,44 @@ export class ApiError extends Error {
   }
 }
 
+function companionSession() {
+  return typeof window === "undefined" ? undefined : window.__CODEX_TASKBOARD_SESSION__;
+}
+
 export function resolveTaskboardUrl(path: string): string {
-  return new URL(path.replace(/^\//, ""), document.baseURI).href;
+  const sessionOrigin = companionSession()?.origin;
+  const browserBase = typeof document === "undefined"
+    ? "http://127.0.0.1:47823/"
+    : document.baseURI;
+  return sessionOrigin
+    ? new URL(path, `${sessionOrigin}/`).href
+    : new URL(path.replace(/^\//, ""), browserBase).href;
+}
+
+function addSessionAuthorization(headers: Headers, targetUrl: string) {
+  const session = companionSession();
+  if (session?.token && new URL(targetUrl).origin === new URL(session.origin).origin) {
+    headers.set("Authorization", `Bearer ${session.token}`);
+  }
+  return headers;
+}
+
+export function fetchTaskboard(path: string, init?: RequestInit) {
+  const targetUrl = resolveTaskboardUrl(path);
+  return fetch(targetUrl, {
+    ...init,
+    headers: addSessionAuthorization(new Headers(init?.headers), targetUrl),
+  });
+}
+
+export async function hideTaskboardWindow(): Promise<boolean> {
+  if (!companionSession()) return false;
+  const result = await request<{ accepted: boolean }>("/v1/board/hide", {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey("board-hide") },
+    body: "{}",
+  });
+  return result.accepted === true;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -81,14 +152,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   const readRequest = method === "GET" || method === "HEAD";
+  const retryableRequest = readRequest || headers.has("Idempotency-Key");
   let response: Response;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      response = await fetch(resolveTaskboardUrl(path), { ...init, headers });
+      response = await fetchTaskboard(path, { ...init, headers });
       break;
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") throw error;
-      if (readRequest && attempt < 2) {
+      if (retryableRequest && attempt < 2) {
         await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
         continue;
       }
@@ -126,9 +198,79 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body;
 }
 
+export interface TaskboardStreamEvent {
+  type: string;
+  data: string;
+}
+
+export function subscribeTaskboardEvents(options: {
+  path: string;
+  onOpen?: () => void;
+  onEvent: (event: TaskboardStreamEvent) => void;
+  onError?: () => void;
+}): () => void {
+  const controller = new AbortController();
+  const run = async () => {
+    let retry = 250;
+    while (!controller.signal.aborted) {
+      try {
+        const response = await fetchTaskboard(options.path, {
+          headers: { Accept: "text/event-stream" },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok || !response.body) throw new Error(`Event stream failed (${response.status})`);
+        options.onOpen?.();
+        retry = 250;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let eventType = "message";
+        let dataLines: string[] = [];
+        const dispatch = () => {
+          if (dataLines.length === 0) return;
+          options.onEvent({ type: eventType, data: dataLines.join("\n") });
+          eventType = "message";
+          dataLines = [];
+        };
+        while (!controller.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline < 0) break;
+            const line = buffer.slice(0, newline).replace(/\r$/, "");
+            buffer = buffer.slice(newline + 1);
+            if (line === "") dispatch();
+            else if (line.startsWith("event:")) eventType = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        dispatch();
+        if (!controller.signal.aborted) throw new Error("Event stream closed");
+      } catch (error) {
+        if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) return;
+        options.onError?.();
+      }
+      if (controller.signal.aborted) return;
+      await new Promise<void>((resolve) => {
+        const timer = globalThis.setTimeout(resolve, retry);
+        controller.signal.addEventListener("abort", () => {
+          globalThis.clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+      retry = Math.min(3_000, retry * 2);
+    }
+  };
+  void run();
+  return () => controller.abort();
+}
+
 export async function listProjects(signal?: AbortSignal): Promise<Project[]> {
-  const data = await request<{ projects: Project[] }>("/api/projects", { signal });
-  return data.projects;
+  const projects = await request<V1Project[]>("/v1/projects", { signal });
+  return projects.map(projectFromV1);
 }
 
 export async function getJiraConnection(signal?: AbortSignal): Promise<JiraConnection> {
@@ -227,22 +369,6 @@ export async function getHostRuntime(signal?: AbortSignal): Promise<HostContext 
         }
       : {}),
   };
-}
-
-export async function getCodexThreadProgress(
-  threadIds: string[],
-  signal?: AbortSignal,
-): Promise<Record<string, { completed: number | null; total: number | null; running: boolean } | null>> {
-  const query = new URLSearchParams();
-  for (const threadId of threadIds) query.append("threadId", threadId);
-  const data = await request<{
-    progress: Record<string, {
-      completed: number | null;
-      total: number | null;
-      running: boolean;
-    } | null>;
-  }>(`/api/local/codex-thread-progress?${query}`, { signal });
-  return data.progress;
 }
 
 export async function publishHostRuntime(context: HostContext): Promise<void> {
@@ -360,13 +486,13 @@ export function subscribeAiChatThread(
   onHint: (type: "ai.event" | "ai.run") => void,
   onError?: () => void,
 ): () => void {
-  const source = new EventSource(
-    resolveTaskboardUrl(`/api/local/ai/threads/${encodeURIComponent(threadId)}/events`),
-  );
-  source.addEventListener("ai.event", () => onHint("ai.event"));
-  source.addEventListener("ai.run", () => onHint("ai.run"));
-  if (onError) source.addEventListener("error", onError);
-  return () => source.close();
+  return subscribeTaskboardEvents({
+    path: `/api/local/ai/threads/${encodeURIComponent(threadId)}/events`,
+    onEvent: (event) => {
+      if (event.type === "ai.event" || event.type === "ai.run") onHint(event.type);
+    },
+    onError,
+  });
 }
 
 export async function listDeviceWorkspaces(signal?: AbortSignal): Promise<Record<string, string>> {
@@ -420,37 +546,38 @@ export async function createProject(input: {
   name: string;
   workspacePath: string | null;
 }): Promise<Project> {
-  const data = await request<{ project: Project }>("/api/projects", {
+  const project = await request<V1Project>("/v1/projects", {
     method: "POST",
-    body: JSON.stringify(input),
+    headers: { "Idempotency-Key": idempotencyKey("project-create") },
+    body: JSON.stringify({ id: input.id, name: input.name }),
   });
-  return data.project;
+  return projectFromV1(project);
 }
 
 export async function createProjectLabel(projectId: string, label: string): Promise<Project> {
-  const data = await request<{ project: Project }>(
-    `/api/projects/${encodeURIComponent(projectId)}/labels`,
+  const project = await request<V1Project>(
+    `/v1/projects/${encodeURIComponent(projectId)}/labels`,
     {
       method: "POST",
       body: JSON.stringify({ label }),
     },
   );
-  return data.project;
+  return projectFromV1(project);
 }
 
 export async function deleteProjectLabel(projectId: string, label: string): Promise<Project> {
-  const data = await request<{ project: Project }>(
-    `/api/projects/${encodeURIComponent(projectId)}/labels`,
+  const project = await request<V1Project>(
+    `/v1/projects/${encodeURIComponent(projectId)}/labels`,
     {
       method: "DELETE",
       body: JSON.stringify({ label }),
     },
   );
-  return data.project;
+  return projectFromV1(project);
 }
 
 export async function deleteProject(projectId: string): Promise<void> {
-  await request(`/api/projects/${encodeURIComponent(projectId)}`, {
+  await request(`/v1/projects/${encodeURIComponent(projectId)}`, {
     method: "DELETE",
   });
 }
@@ -479,8 +606,8 @@ async function listTasksByArchive(
   signal?: AbortSignal,
 ): Promise<Task[]> {
   const params = new URLSearchParams({ projectId, archived });
-  const data = await request<{ tasks: Task[] }>(`/api/tasks?${params}`, { signal });
-  return data.tasks;
+  const tasks = await request<V1Task[]>(`/v1/tasks?${params}`, { signal });
+  return tasks.map(taskFromV1);
 }
 
 export function listTasks(projectId: string, signal?: AbortSignal): Promise<Task[]> {
@@ -488,11 +615,11 @@ export function listTasks(projectId: string, signal?: AbortSignal): Promise<Task
 }
 
 export async function getTask(taskId: string, signal?: AbortSignal): Promise<Task> {
-  const data = await request<{ task: Task }>(
-    `/api/tasks/${encodeURIComponent(taskId)}`,
+  const task = await request<V1Task>(
+    `/v1/tasks/${encodeURIComponent(taskId)}`,
     { signal },
   );
-  return data.task;
+  return taskFromV1(task);
 }
 
 export function listArchivedTasks(projectId: string, signal?: AbortSignal): Promise<Task[]> {
@@ -500,19 +627,22 @@ export function listArchivedTasks(projectId: string, signal?: AbortSignal): Prom
 }
 
 export async function createTask(projectId: string, draft: TaskDraft, threadId?: string): Promise<Task> {
-  const data = await request<{ task: Task }>("/api/tasks", {
+  const { assigneeTarget: _assigneeTarget, developmentContext: _developmentContext, ...v1Draft } = draft;
+  const task = await request<V1Task>("/v1/tasks", {
     method: "POST",
-    body: JSON.stringify({ projectId, ...draft, ...(threadId ? { threadId } : {}) }),
+    headers: { "Idempotency-Key": idempotencyKey("task-create") },
+    body: JSON.stringify({ projectId, ...v1Draft }),
   });
-  return data.task;
+  return taskFromV1(task);
 }
 
 export async function updateTask(task: Task, draft: TaskDraft, threadId?: string): Promise<Task> {
-  const data = await request<{ task: Task }>(`/api/tasks/${encodeURIComponent(task.id)}`, {
+  const { assigneeTarget: _assigneeTarget, developmentContext: _developmentContext, ...v1Draft } = draft;
+  const updated = await request<V1Task>(`/v1/tasks/${encodeURIComponent(task.id)}`, {
     method: "PATCH",
-    body: JSON.stringify({ version: task.version, ...draft, ...(threadId ? { threadId } : {}) }),
+    body: JSON.stringify({ version: task.version, ...v1Draft }),
   });
-  return data.task;
+  return taskFromV1(updated);
 }
 
 export async function moveTask(
@@ -522,46 +652,44 @@ export async function moveTask(
   threadBinding?: CodexThreadBinding | null,
   threadId?: string,
 ): Promise<Task> {
-  const data = await request<{ task: Task }>(
-    `/api/tasks/${encodeURIComponent(task.id)}/move`,
+  const moved = await request<V1Task>(
+    `/v1/tasks/${encodeURIComponent(task.id)}/move`,
     {
       method: "POST",
       body: JSON.stringify({
         version: task.version,
         status,
         ...(sortOrder === undefined ? {} : { sortOrder }),
-        ...(threadBinding === undefined ? {} : { threadBinding }),
-        ...(threadId ? { threadId } : {}),
       }),
     },
   );
-  return data.task;
+  return taskFromV1(moved);
 }
 
 export async function archiveTask(task: Task, threadId?: string): Promise<Task> {
-  const data = await request<{ task: Task }>(
-    `/api/tasks/${encodeURIComponent(task.id)}/archive`,
+  const archived = await request<V1Task>(
+    `/v1/tasks/${encodeURIComponent(task.id)}/archive`,
     {
       method: "POST",
-      body: JSON.stringify({ version: task.version, ...(threadId ? { threadId } : {}) }),
+      body: JSON.stringify({ version: task.version }),
     },
   );
-  return data.task;
+  return taskFromV1(archived);
 }
 
 export async function restoreTask(task: Task, threadId?: string): Promise<Task> {
-  const data = await request<{ task: Task }>(
-    `/api/tasks/${encodeURIComponent(task.id)}/restore`,
+  const restored = await request<V1Task>(
+    `/v1/tasks/${encodeURIComponent(task.id)}/restore`,
     {
       method: "POST",
-      body: JSON.stringify({ version: task.version, ...(threadId ? { threadId } : {}) }),
+      body: JSON.stringify({ version: task.version }),
     },
   );
-  return data.task;
+  return taskFromV1(restored);
 }
 
 export async function deleteArchivedTask(task: Task): Promise<void> {
-  await request(`/api/tasks/${encodeURIComponent(task.id)}`, {
+  await request(`/v1/tasks/${encodeURIComponent(task.id)}`, {
     method: "DELETE",
     body: JSON.stringify({ version: task.version }),
   });
@@ -573,13 +701,14 @@ export async function addTaskRelation(
   relatedTaskId: string,
   threadId?: string,
 ): Promise<{ task: Task; relatedTask: Task }> {
-  return request<{ task: Task; relatedTask: Task }>(
-    `/api/tasks/${encodeURIComponent(task.id)}/relations/${type}/${encodeURIComponent(relatedTaskId)}`,
+  const result = await request<{ task: V1Task; relatedTask: V1Task }>(
+    `/v1/tasks/${encodeURIComponent(task.id)}/relations/${type}/${encodeURIComponent(relatedTaskId)}`,
     {
       method: "POST",
-      body: JSON.stringify({ version: task.version, ...(threadId ? { threadId } : {}) }),
+      body: JSON.stringify({ version: task.version }),
     },
   );
+  return { task: taskFromV1(result.task), relatedTask: taskFromV1(result.relatedTask) };
 }
 
 export async function removeTaskRelation(
@@ -588,32 +717,32 @@ export async function removeTaskRelation(
   relatedTaskId: string,
   threadId?: string,
 ): Promise<{ task: Task; relatedTask: Task }> {
-  return request<{ task: Task; relatedTask: Task }>(
-    `/api/tasks/${encodeURIComponent(task.id)}/relations/${type}/${encodeURIComponent(relatedTaskId)}`,
+  const result = await request<{ task: V1Task; relatedTask: V1Task }>(
+    `/v1/tasks/${encodeURIComponent(task.id)}/relations/${type}/${encodeURIComponent(relatedTaskId)}`,
     {
       method: "DELETE",
-      body: JSON.stringify({ version: task.version, ...(threadId ? { threadId } : {}) }),
+      body: JSON.stringify({ version: task.version }),
     },
   );
+  return { task: taskFromV1(result.task), relatedTask: taskFromV1(result.relatedTask) };
 }
 
 export async function listComments(taskId: string, signal?: AbortSignal): Promise<Comment[]> {
-  const data = await request<{ comments: Comment[] }>(
-    `/api/tasks/${encodeURIComponent(taskId)}/comments`,
+  const comments = await request<V1Comment[]>(
+    `/v1/tasks/${encodeURIComponent(taskId)}/comments`,
     { signal },
   );
-  return data.comments;
+  return comments.map(commentFromV1);
 }
 
 export async function listTaskActivities(
   taskId: string,
   signal?: AbortSignal,
 ): Promise<TaskChangeActivity[]> {
-  const data = await request<{ activities: TaskChangeActivity[] }>(
-    `/api/tasks/${encodeURIComponent(taskId)}/activities`,
+  return request<TaskChangeActivity[]>(
+    `/v1/tasks/${encodeURIComponent(taskId)}/activities`,
     { signal },
   );
-  return data.activities;
 }
 
 export async function createComment(
@@ -622,106 +751,120 @@ export async function createComment(
   threadId?: string,
   threadBinding?: CodexThreadBinding | null,
 ): Promise<Comment> {
-  const data = await request<{ comment: Comment }>(
-    `/api/tasks/${encodeURIComponent(taskId)}/comments`,
+  const comment = await request<V1Comment>(
+    `/v1/tasks/${encodeURIComponent(taskId)}/comments`,
     {
       method: "POST",
-      body: JSON.stringify({
-        body,
-        ...(threadId ? { threadId } : {}),
-        ...(threadBinding === undefined ? {} : { threadBinding }),
-      }),
+      headers: { "Idempotency-Key": idempotencyKey("comment-create") },
+      body: JSON.stringify({ body }),
     },
   );
-  return data.comment;
+  return commentFromV1(comment);
 }
 
 export async function updateComment(comment: Comment, body: string, threadId?: string): Promise<Comment> {
-  const data = await request<{ comment: Comment }>(
-    `/api/comments/${encodeURIComponent(comment.id)}`,
+  const updated = await request<V1Comment>(
+    `/v1/comments/${encodeURIComponent(comment.id)}`,
     {
       method: "PATCH",
-      body: JSON.stringify({ version: comment.version, body, ...(threadId ? { threadId } : {}) }),
+      body: JSON.stringify({ version: comment.version, body }),
     },
   );
-  return data.comment;
+  return commentFromV1(updated);
 }
 
 export async function deleteComment(comment: Comment, threadId?: string): Promise<void> {
-  await request(`/api/comments/${encodeURIComponent(comment.id)}`, {
+  await request(`/v1/comments/${encodeURIComponent(comment.id)}`, {
     method: "DELETE",
-    body: JSON.stringify({ version: comment.version, ...(threadId ? { threadId } : {}) }),
+    body: JSON.stringify({ version: comment.version }),
   });
 }
 
 export async function listAttachments(taskId: string, signal?: AbortSignal): Promise<Attachment[]> {
-  const data = await request<{ attachments: Attachment[] }>(
-    `/api/tasks/${encodeURIComponent(taskId)}/attachments`,
+  return request<Attachment[]>(
+    `/v1/tasks/${encodeURIComponent(taskId)}/attachments`,
     { signal },
   );
-  return data.attachments;
+}
+
+export async function listCommentAttachments(
+  commentId: string,
+  signal?: AbortSignal,
+): Promise<Attachment[]> {
+  return request<Attachment[]>(
+    `/v1/comments/${encodeURIComponent(commentId)}/attachments`,
+    { signal },
+  );
 }
 
 export async function uploadAttachment(taskId: string, file: File): Promise<Attachment> {
-  const data = await request<{ attachment: Attachment }>(
-    `/api/tasks/${encodeURIComponent(taskId)}/attachments`,
+  return request<Attachment>(
+    `/v1/tasks/${encodeURIComponent(taskId)}/attachments`,
     {
       method: "POST",
       headers: {
         "Content-Type": file.type || "application/octet-stream",
+        "Idempotency-Key": idempotencyKey("task-attachment-upload"),
         "X-Taskboard-Filename": encodeURIComponent(file.name),
       },
       body: file,
     },
   );
-  return data.attachment;
 }
 
 export async function uploadCommentAttachment(commentId: string, file: File): Promise<Attachment> {
-  const data = await request<{ attachment: Attachment }>(
-    `/api/comments/${encodeURIComponent(commentId)}/attachments`,
+  return request<Attachment>(
+    `/v1/comments/${encodeURIComponent(commentId)}/attachments`,
     {
       method: "POST",
       headers: {
         "Content-Type": file.type || "application/octet-stream",
+        "Idempotency-Key": idempotencyKey("comment-attachment-upload"),
         "X-Taskboard-Filename": encodeURIComponent(file.name),
       },
       body: file,
     },
   );
-  return data.attachment;
 }
 
 export async function deleteAttachment(attachment: Attachment): Promise<void> {
-  await request(`/api/attachments/${encodeURIComponent(attachment.id)}`, {
+  await request(`/v1/attachments/${encodeURIComponent(attachment.id)}`, {
     method: "DELETE",
   });
 }
 
 export function attachmentContentUrl(attachment: Attachment): string {
-  return `api/attachments/${encodeURIComponent(attachment.id)}/content`;
+  return `/v1/attachments/${encodeURIComponent(attachment.id)}/content`;
 }
 
 export function attachmentDownloadUrl(attachment: Attachment): string {
-  return `api/attachments/${encodeURIComponent(attachment.id)}/download`;
+  return `/v1/attachments/${encodeURIComponent(attachment.id)}/download`;
+}
+
+export function taskboardAttachmentContentPath(value: string): string | null {
+  const relativeMatch = value.match(/^\/?(?:v1|api)\/attachments\/([^/?#]+)\/content$/);
+  if (relativeMatch) return `/v1/attachments/${relativeMatch[1]}/content`;
+
+  try {
+    const url = new URL(value);
+    const match = url.pathname.match(/^\/(?:v1|api)\/attachments\/([^/]+)\/content$/);
+    const isLoopback = url.hostname === "127.0.0.1"
+      || url.hostname === "[::1]"
+      || url.hostname === "::1"
+      || url.hostname === "localhost";
+    return isLoopback && match ? `/v1/attachments/${match[1]}/content` : null;
+  } catch {
+    return null;
+  }
 }
 
 export function resolvePersistedAttachmentUrl(value: string): string {
-  if (/^\/?api\/attachments\/[^/?#]+\/content$/.test(value)) {
-    return resolveTaskboardUrl(value);
-  }
-  try {
-    const url = new URL(value);
-    const match = url.pathname.match(/\/api\/attachments\/([^/]+)\/content$/);
-    if (url.protocol === "http:" && url.hostname === "127.0.0.1" && match) {
-      return resolveTaskboardUrl(`/api/attachments/${match[1]}/content`);
-    }
-  } catch {
-    return value;
-  }
-  return value;
+  const attachmentPath = taskboardAttachmentContentPath(value);
+  return attachmentPath ? resolveTaskboardUrl(attachmentPath) : value;
 }
 
 export function markdownIncludesAttachment(markdown: string, attachment: Attachment): boolean {
-  return markdown.includes(`api/attachments/${encodeURIComponent(attachment.id)}/content`);
+  const attachmentId = encodeURIComponent(attachment.id);
+  return markdown.includes(`v1/attachments/${attachmentId}/content`)
+    || markdown.includes(`api/attachments/${attachmentId}/content`);
 }

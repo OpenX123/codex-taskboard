@@ -2,6 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import {
   lstat,
   mkdtemp,
@@ -15,6 +16,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { verifyUpdaterSignature } from "./verify-updater-signature.mjs";
+import { verifyPackagedHelperContract } from "./macos-helper-contract.mjs";
+import { auditBundledApplicationResources } from "./bundle-security-audit.mjs";
 
 const appPath = process.argv[2] ? path.resolve(process.argv[2]) : null;
 const dmgPath = process.argv[3] ? path.resolve(process.argv[3]) : null;
@@ -95,6 +98,28 @@ function verifyApp(targetPath) {
       throw new Error(`Node is missing ${entitlement}`);
     }
   }
+  const [mcpHelper, taskboardHelper] = verifyPackagedHelperContract(targetPath);
+  for (const helperPath of [mcpHelper, taskboardHelper]) {
+    run("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", helperPath]);
+    const details = signingDetails(helperPath);
+    if (!details.includes(`TeamIdentifier=${releasePolicy.appleTeamId}`)) {
+      throw new Error(`${path.basename(helperPath)} does not use Apple Team ${releasePolicy.appleTeamId}`);
+    }
+    if (!/flags=.*runtime/.test(details)) {
+      throw new Error(`${path.basename(helperPath)} is missing the hardened runtime flag`);
+    }
+  }
+  const mcpCheck = run(mcpHelper, ["--self-check"]).stdout;
+  const mcpReport = JSON.parse(mcpCheck);
+  if (
+    mcpReport.helper !== "node-adapter"
+    || realpathSync(mcpReport.node) !== realpathSync(nodePath)
+  ) {
+    throw new Error("Packaged MCP helper did not execute the App-bundled Node adapter");
+  }
+  if (!run(taskboardHelper, ["--help"]).stdout.includes("Usage: taskboard")) {
+    throw new Error("Packaged taskboard helper did not execute the bundled CLI");
+  }
 }
 
 async function manifest(root, relative = "") {
@@ -134,7 +159,7 @@ await verifyUpdaterSignature({
 
 const latest = JSON.parse(await readFile(path.join(releaseDirectory, "latest.json"), "utf8"));
 if (latest.version !== packageJson.version) throw new Error("latest.json version is incorrect");
-const expectedUrl = `https://github.com/chuspeeism/dashi-taskboard/releases/download/${releaseTag}/${artifactName}`;
+const expectedUrl = `https://github.com/OpenX123/codex-taskboard/releases/download/${releaseTag}/${artifactName}`;
 const expectedPlatforms = [
   "darwin-aarch64",
   "darwin-x86_64",
@@ -152,6 +177,7 @@ for (const platform of Object.values(latest.platforms)) {
   }
 }
 
+await auditBundledApplicationResources(path.join(appPath, "Contents", "Resources", "app"));
 verifyApp(appPath);
 run("/usr/bin/hdiutil", ["verify", dmgPath]);
 run("/usr/bin/xcrun", ["stapler", "validate", dmgPath]);
